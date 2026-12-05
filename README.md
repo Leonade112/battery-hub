@@ -1,6 +1,6 @@
 # BatteryHub
 
-这是作者自用的一款插件，目前只包括自用鼠标的功能。
+这是作者自用的一款插件，目前只支持自用的一些鼠标(Pulsar Tenz 2.0, X2H Crazylight, Scyrox V8s, V6s, ATK F1V2)
 极轻量的 Windows 无线鼠标电量与驱动参数监控工具，采用 **纯 Rust + 原生 Win32 API（仅依赖 `windows` crate）** 编写，零 WebView / Electron / Qt / JSON 序列化依赖。
 
 - **极致轻巧**：单文件绿色可执行程序 `dist/battery_hub.exe` 仅 **~323 KB**，桌面常驻内存实测约 **1.1~1.5 MB**。
