@@ -7,16 +7,23 @@
 //!
 //! Frame layout (17 bytes, Report ID `0x08` included):
 //!   `[0]`      = `0x08` (Report ID)
-//!   `[1]`      = Command (`0x01` handshake, `0x03` online, `0x04` battery, `0x08` read flash,
-//!                `0x0E` active profile, `0x10` ReadCIDMID, `0x12` mouse FW, `0x1D` dongle FW)
+//!   `[1]`      = Command (`0x01` handshake, `0x03` online, `0x04` battery, `0x07` write flash,
+//!                `0x08` read flash, `0x0E` active profile, `0x10` ReadCIDMID, `0x12` mouse FW,
+//!                `0x1D` dongle FW)
 //!   `[2]`      = Status (`0x00` = OK on replies)
-//!   `[3..5]`   = Flash address big-endian (`cmd 0x08`)
+//!   `[3..5]`   = Flash address big-endian (`cmd 0x07` / `0x08`)
 //!   `[5]`      = Data length (`0..=10`)
 //!   `[6..16]`  = Payload (10 bytes)
 //!   `[16]`     = Checksum = `(0x55 - sum(bytes[0..16])) & 0xFF`
 
-use crate::hid::{HidCollection, HidHandle};
-use crate::protocol::{BatteryInfo, DriverInfo, ProtocolError, RawFrame};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::hid::{HidCollection, HidHandle, enumerate_hid};
+use crate::protocol::{
+    BatteryInfo, DriverInfo, PlannedWrite, ProtocolError, RawFrame, WriteCaps, WriteParam,
+    WriteTraceReport, WriteTraceStep, collection_matches,
+};
 use crate::registry::{Brand, ConnectionMode, DeviceSpec, SensorKind, refine_compx_identity};
 
 const REPORT_ID: u8 = 0x08;
@@ -27,6 +34,7 @@ const REPLY_TIMEOUT_MS: u64 = 450;
 const CMD_HANDSHAKE: u8 = 0x01;
 const CMD_ONLINE: u8 = 0x03;
 const CMD_BATTERY: u8 = 0x04;
+const CMD_WRITE_FLASH: u8 = 0x07;
 const CMD_READ_FLASH: u8 = 0x08;
 const CMD_ACTIVE_PROFILE: u8 = 0x0E;
 const CMD_READ_CID_MID: u8 = 0x10;
@@ -34,11 +42,18 @@ const CMD_MOUSE_FW: u8 = 0x12;
 const CMD_DONGLE_FW: u8 = 0x1D;
 
 const FLASH_SYSTEM: u16 = 0x0000; // 6B: polling rate, dpi count, active dpi stage
-const FLASH_LOD: u16 = 0x000A; // 2B: lift-off distance code + seal
+const FLASH_REPORT_RATE: u16 = 0x0000; // 2B sealed
+const FLASH_CURRENT_DPI: u16 = 0x0004; // 2B sealed (0-based active DPI stage index)
+const FLASH_LOD: u16 = 0x000A; // 2B sealed: lift-off distance code + seal
 const FLASH_DPI_LEGACY: u16 = 0x000C; // 4B per stage
 const FLASH_DPI_3955: u16 = 0x1B00; // 6B per stage (XS-2 / PAW3955 / PAW3955Master)
 const FLASH_ADVANCED: u16 = 0x00A9; // 10B: debounce, motion_sync, sleep(0xAD), angle_snap, ripple
-const FLASH_SLEEP_ALT: u16 = 0x00B7; // 2B: secondary / Nordic Pulsar sleep timer (10s units)
+const FLASH_DEBOUNCE: u16 = 0x00A9; // 2B sealed (ms)
+const FLASH_MOTION_SYNC: u16 = 0x00AB; // 2B sealed (0/1)
+const FLASH_SLEEP: u16 = 0x00AD; // 2B sealed (10s units)
+const FLASH_ANGLE_SNAP: u16 = 0x00AF; // 2B sealed (0/1)
+const FLASH_RIPPLE: u16 = 0x00B1; // 2B sealed (0/1)
+const FLASH_SLEEP_ALT: u16 = 0x00B7; // 2B sealed: Pulsar Performance/Sleep mirror (10s units)
 
 /// Computes the CompX `0x55` complement checksum over `bytes[0..16]`.
 pub fn checksum(bytes_0_to_15: &[u8]) -> u8 {
@@ -157,12 +172,263 @@ pub fn decode_polling_rate(code: u8) -> Option<u16> {
     }
 }
 
+/// Encodes a CompX polling rate in Hz into its flash code byte.
+/// Verified against `bbb.pulsar.gg/cMouse/js/app.3c0ec370.js` (`_i`) and OpenMouse `pulsarEncodePollingRate`.
+pub fn encode_polling_rate(hz: u16) -> Option<u8> {
+    match hz {
+        125 => Some(0x08),
+        250 => Some(0x04),
+        500 => Some(0x02),
+        1000 => Some(0x01),
+        2000 => Some(0x10),
+        4000 => Some(0x20),
+        8000 => Some(0x40),
+        _ => None,
+    }
+}
+
+/// Decodes CompX `cmd 0x01` handshake `info.type` (`frame[12]`) into hardware max polling rate (Hz).
+/// Verified against `bbb.pulsar.gg/cMouse/js/app.3c0ec370.js`:
+/// `0=wireless 1K, 1=wireless 4K, 2=wired 1K, 3=wired 8K, 4=wireless 2K, 5=wireless 8K`.
+pub const fn decode_max_polling_rate(conn_type: u8) -> Option<u16> {
+    match conn_type {
+        0 | 2 => Some(1000),
+        4 => Some(2000),
+        1 => Some(4000),
+        3 | 5 => Some(8000),
+        _ => None,
+    }
+}
+
+/// Packs a single-byte CompX sealed register pair `[val, (0x55 - val) & 0xFF]`.
+#[inline]
+pub const fn pack_sealed_byte(val: u8) -> [u8; 2] {
+    [val, CHECKSUM_TARGET.wrapping_sub(val)]
+}
+
+/// Builds a 17-byte `cmd 0x07` flash write frame for a 2-byte sealed register.
+pub fn build_write_sealed_byte(addr: u16, val: u8) -> [u8; FRAME_LEN] {
+    let pair = pack_sealed_byte(val);
+    build_frame(CMD_WRITE_FLASH, addr, 2, &pair)
+}
+
 /// Validates a `(value, seal)` pair where `(value + seal) & 0xFF == 0x55`.
 fn unpack_sealed_byte(pair: &[u8]) -> Option<u8> {
     if pair.len() < 2 {
         return None;
     }
     (pair[0].wrapping_add(pair[1]) == CHECKSUM_TARGET).then_some(pair[0])
+}
+
+/// Returns `(min_dpi, max_dpi, ui_coarse_button_step)` based on actual hardware register resolution
+/// (NOT artificially crippled by vendor web-UI sliders).
+pub const fn dpi_limits(sensor: SensorKind) -> (u32, u32, u32) {
+    match sensor {
+        // 6-byte `0x1B00` LE (`DPI - 1`) hardware registers: native 1-DPI resolution!
+        SensorKind::Pulsar3955 => (50, 42_000, 10),
+        SensorKind::Scyrox3955 => (50, 50_000, 10), // 1 DPI (50..=42000), 2 DPI (42002..=50000)
+        SensorKind::AtkPaw3955Master => (50, 40_000, 10),
+        // 4-byte `0x000C` multi-band hardware registers: 10 (<=10k), 50 (<=30k), 100 (>30k)
+        SensorKind::PulsarX1 => (10, 32_000, 10),
+        SensorKind::AtkUltra => (10, 42_000, 10),
+        // 4-byte `0x000C` physical 50-DPI registers
+        SensorKind::Pulsar3950 => (50, 32_000, 50), // 50 (<=30k), 100 (>30k)
+        SensorKind::Scyrox3950 => (50, 30_000, 50),
+        SensorKind::AtkStep50 => (100, 30_000, 50),
+        SensorKind::Native => (50, 32_000, 50),
+    }
+}
+
+/// Clamps `dpi` to the sensor's legal range and rounds to the nearest hardware-representable step.
+pub fn align_dpi(sensor: SensorKind, dpi: u32) -> u32 {
+    let (min_dpi, max_dpi, _) = dpi_limits(sensor);
+    let clamped = dpi.clamp(min_dpi, max_dpi);
+    match sensor {
+        // 6-byte `0x1B00` LE `DPI - 1` registers: true 1-DPI hardware resolution.
+        SensorKind::Pulsar3955 | SensorKind::AtkPaw3955Master => clamped,
+        // Scyrox 3955 (`0x1B00` 6B): 1-DPI native in 50..=42000, 2× multiplier (step 2) in 42002..=50000.
+        SensorKind::Scyrox3955 => {
+            if clamped <= 42_000 {
+                clamped
+            } else {
+                ((clamped + 1) & !1).clamp(42_002, max_dpi)
+            }
+        }
+        SensorKind::PulsarX1 | SensorKind::AtkUltra => {
+            if clamped <= 10_000 {
+                ((clamped + 5) / 10 * 10).clamp(min_dpi, 10_000)
+            } else if clamped <= 30_000 {
+                let offset = clamped - 10_050;
+                if clamped < 10_025 {
+                    10_000
+                } else {
+                    (10_050 + ((offset + 25) / 50) * 50).min(30_000)
+                }
+            } else {
+                let offset = clamped.saturating_sub(30_100);
+                if clamped < 30_050 {
+                    30_000
+                } else {
+                    (30_100 + ((offset + 50) / 100) * 100).min(max_dpi)
+                }
+            }
+        }
+        SensorKind::Pulsar3950 => {
+            if clamped <= 30_000 {
+                ((clamped + 25) / 50 * 50).clamp(min_dpi, 30_000)
+            } else if clamped < 30_050 {
+                30_000
+            } else {
+                (30_100 + (((clamped - 30_100) + 50) / 100) * 100).min(max_dpi)
+            }
+        }
+        SensorKind::Scyrox3950 | SensorKind::AtkStep50 => {
+            ((clamped + 25) / 50 * 50).clamp(min_dpi, max_dpi)
+        }
+        SensorKind::Native => clamped,
+    }
+}
+
+/// Returns the optional fine DPI step size for sensors whose hardware register natively supports
+/// 1-DPI granularity (`0x1B00` 6-byte LE `DPI - 1`); returns `None` for 10-step / 50-step registers.
+pub const fn dpi_fine_step(sensor: SensorKind) -> Option<u32> {
+    match sensor {
+        SensorKind::Pulsar3955 | SensorKind::Scyrox3955 | SensorKind::AtkPaw3955Master => Some(1),
+        _ => None,
+    }
+}
+
+/// Computes the next legal DPI when pressing the Flyout `-` (`dir < 0`) or `+` (`dir > 0`) button.
+pub fn step_dpi(sensor: SensorKind, current: u32, dir: i32) -> u32 {
+    let (min_dpi, max_dpi, base_step) = dpi_limits(sensor);
+    let cur = align_dpi(sensor, current);
+    if dir == 0 {
+        return cur;
+    }
+    let step = match sensor {
+        SensorKind::PulsarX1 | SensorKind::AtkUltra => {
+            if dir > 0 {
+                if cur < 10_000 {
+                    10
+                } else if cur < 30_000 {
+                    50
+                } else {
+                    100
+                }
+            } else if cur <= 10_000 {
+                10
+            } else if cur <= 30_000 {
+                50
+            } else {
+                100
+            }
+        }
+        SensorKind::Pulsar3950 => {
+            if (dir > 0 && cur >= 30_000) || (dir < 0 && cur > 30_000) {
+                100
+            } else {
+                50
+            }
+        }
+        _ => base_step,
+    };
+    let next = if dir > 0 {
+        cur.saturating_add(step).min(max_dpi)
+    } else {
+        cur.saturating_sub(step).max(min_dpi)
+    };
+    align_dpi(sensor, next)
+}
+
+/// Steps `current` DPI by signed `delta` (e.g. `-10`, `-1`, `+1`, `+10`, `-50`, `+50`),
+/// strictly clamped to the sensor's legal `[min_dpi, max_dpi]` range and aligned to hardware.
+pub fn step_dpi_by(sensor: SensorKind, current: u32, delta: i32) -> u32 {
+    if delta == 0 {
+        return align_dpi(sensor, current);
+    }
+    if dpi_fine_step(sensor) == Some(1) {
+        let (min_dpi, max_dpi, _) = dpi_limits(sensor);
+        let cur = align_dpi(sensor, current);
+        let mut mag = delta.unsigned_abs();
+        // Scyrox 3955 uses a 2× hardware multiplier above 42,000 DPI (hardware step = 2).
+        if sensor == SensorKind::Scyrox3955
+            && mag == 1
+            && ((delta > 0 && cur >= 42_000) || (delta < 0 && cur > 42_000))
+        {
+            mag = 2;
+        }
+        let next = if delta > 0 {
+            cur.saturating_add(mag).min(max_dpi)
+        } else {
+            cur.saturating_sub(mag).max(min_dpi)
+        };
+        align_dpi(sensor, next)
+    } else {
+        step_dpi(sensor, current, delta.signum())
+    }
+}
+
+/// Encodes one DPI stage payload (4 bytes for legacy `0x000C`, 6 bytes for `0x1B00` 3955).
+/// Verified byte-for-byte against `bbb.pulsar.gg/cMouse/js/app.3c0ec370.js` (`Ti`/`Mi`) & OpenMouse.
+pub fn encode_dpi_stage(sensor: SensorKind, dpi: u32) -> Option<Vec<u8>> {
+    let aligned = align_dpi(sensor, dpi);
+    match sensor {
+        SensorKind::Pulsar3955 | SensorKind::Scyrox3955 | SensorKind::AtkPaw3955Master => {
+            let (raw, flags) = if aligned <= 42_000 {
+                (aligned - 1, 0x00u8)
+            } else if sensor == SensorKind::Scyrox3955 && aligned <= 50_000 {
+                (aligned / 2 - 1, 0x11u8)
+            } else {
+                return None;
+            };
+            let lo = (raw & 0xFF) as u8;
+            let hi = ((raw >> 8) & 0xFF) as u8;
+            let ext = ((raw >> 16) & 0x03) as u8;
+            let f = (ext << 2) | (ext << 6) | flags;
+            let sum = lo
+                .wrapping_add(hi)
+                .wrapping_add(lo)
+                .wrapping_add(hi)
+                .wrapping_add(f);
+            let seal = CHECKSUM_TARGET.wrapping_sub(sum);
+            Some(vec![lo, hi, lo, hi, f, seal])
+        }
+        SensorKind::PulsarX1 | SensorKind::AtkUltra => {
+            let (raw, dpi_ex) = if aligned <= 10_000 {
+                (aligned / 10 - 1, 0x00u8)
+            } else if aligned <= 30_000 {
+                ((aligned - 10_050) / 50, 0x22u8)
+            } else {
+                ((aligned / 2 - 10_050) / 50, 0x33u8)
+            };
+            let low = (raw & 0xFF) as u8;
+            let high = ((raw >> 8) & 0x03) as u8;
+            let flags = (high << 2) | (high << 6) | dpi_ex;
+            let seal = CHECKSUM_TARGET
+                .wrapping_sub(low)
+                .wrapping_sub(low)
+                .wrapping_sub(flags);
+            Some(vec![low, low, flags, seal])
+        }
+        SensorKind::Pulsar3950 | SensorKind::Scyrox3950 | SensorKind::AtkStep50 => {
+            let (raw, dpi_ex) = if aligned <= 30_000 {
+                (aligned / 50 - 1, 0x00u8)
+            } else if sensor == SensorKind::Pulsar3950 {
+                (aligned / 100 - 1, 0x11u8)
+            } else {
+                return None;
+            };
+            let low = (raw & 0xFF) as u8;
+            let high = ((raw >> 8) & 0x03) as u8;
+            let flags = (high << 2) | (high << 6) | dpi_ex;
+            let seal = CHECKSUM_TARGET
+                .wrapping_sub(low)
+                .wrapping_sub(low)
+                .wrapping_sub(flags);
+            Some(vec![low, low, flags, seal])
+        }
+        SensorKind::Native => None,
+    }
 }
 
 /// Decodes one DPI stage record according to the mouse's sensor codec.
@@ -269,6 +535,262 @@ pub fn decode_lod_mm(sensor: SensorKind, code: u8) -> Option<f32> {
     }
 }
 
+/// Encodes lift-off distance in tenths of mm (e.g. `7` = `0.7 mm`) into sensor register code.
+pub fn encode_lod_tenths(sensor: SensorKind, tenths_mm: u8) -> Option<u8> {
+    match sensor {
+        SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => match tenths_mm {
+            7 => Some(0x03),
+            10 => Some(0x01),
+            20 => Some(0x02),
+            _ => None,
+        },
+        SensorKind::Pulsar3955
+        | SensorKind::AtkUltra
+        | SensorKind::AtkPaw3955Master
+        | SensorKind::AtkStep50 => (7..=17).contains(&tenths_mm).then(|| tenths_mm - 6),
+        SensorKind::Scyrox3955 => match tenths_mm {
+            7 => Some(1),
+            9 => Some(2),
+            12 => Some(3),
+            14 => Some(4),
+            16 => Some(5),
+            _ => None,
+        },
+        SensorKind::Native => None,
+    }
+}
+
+/// Returns the list of legal LOD stops (in tenths of mm) for `sensor`.
+pub fn supported_lod_tenths(sensor: SensorKind) -> Vec<u8> {
+    match sensor {
+        SensorKind::Pulsar3955
+        | SensorKind::AtkUltra
+        | SensorKind::AtkPaw3955Master
+        | SensorKind::AtkStep50 => (7..=17).collect(),
+        SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => vec![7, 10, 20],
+        SensorKind::Scyrox3955 => vec![7, 9, 12, 14, 16],
+        SensorKind::Native => Vec::new(),
+    }
+}
+
+/// Returns the verified auto-sleep presets (seconds) for `brand`.
+pub fn supported_sleep_secs(brand: Brand) -> Vec<u16> {
+    match brand {
+        // Official Pulsar Bibimbap (`LightOffTimeOptions` without 2m) & Scyrox CompX
+        Brand::Pulsar | Brand::Scyrox => vec![10, 30, 60, 300, 600, 1800],
+        // Official OpenMouse ATK CompX (`SLEEP_SECONDS`)
+        Brand::Atk => vec![30, 60, 120, 300, 600, 1800],
+    }
+}
+
+/// Returns whether a sleep timeout (seconds) is legally accepted by `brand`.
+fn is_valid_sleep_secs(brand: Brand, secs: u16) -> bool {
+    if secs < 10 || !secs.is_multiple_of(10) || secs > 1800 {
+        return false;
+    }
+    match brand {
+        Brand::Pulsar | Brand::Scyrox => matches!(secs, 10 | 30 | 60 | 120 | 300 | 600 | 1800),
+        Brand::Atk => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
+    }
+}
+
+/// Returns `(presets_ms, max_ms)` for debounce time.
+pub fn debounce_limits(brand: Brand, sensor: SensorKind) -> (Vec<u8>, u8) {
+    if brand == Brand::Scyrox && sensor == SensorKind::Scyrox3950 {
+        (vec![0, 2, 4, 6, 8, 12, 15, 30], 30)
+    } else {
+        (vec![0, 2, 4, 6, 8, 12, 15], 15)
+    }
+}
+
+/// Computes hardware-verified writable capabilities for a CompX17 device.
+pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
+    let sensor = info.sensor_kind.unwrap_or(spec.default_sensor);
+    let (dpi_min, dpi_max, dpi_button_step) = dpi_limits(sensor);
+
+    let fallback_cap = match spec.connection {
+        ConnectionMode::Wired => 1000,
+        ConnectionMode::Wireless => 8000,
+    };
+    let rate_cap = info
+        .max_polling_rate_hz
+        .unwrap_or(fallback_cap)
+        .max(info.polling_rate_hz.unwrap_or(0));
+    let polling_rates: Vec<u16> = [125u16, 250, 500, 1000, 2000, 4000, 8000]
+        .into_iter()
+        .filter(|&hz| hz <= rate_cap)
+        .collect();
+
+    let (debounce_presets_ms, debounce_max_ms) = debounce_limits(spec.brand, sensor);
+
+    // ATK A9 Ultimate `(1, 3)` stores AngleSnapping at `0x00BF` instead of `0x00AF`; keep it read-only.
+    let angle_register_verified = match spec.brand {
+        Brand::Pulsar | Brand::Scyrox => true,
+        Brand::Atk => info.cid_mid != Some((1, 3)),
+    };
+
+    WriteCaps {
+        writable: true,
+        dpi_min,
+        dpi_max,
+        dpi_button_step,
+        dpi_fine_step: dpi_fine_step(sensor),
+        polling_rates,
+        lod_tenths_mm: supported_lod_tenths(sensor),
+        sleep_secs: supported_sleep_secs(spec.brand),
+        debounce_presets_ms,
+        debounce_max_ms,
+        can_motion_sync: info.motion_sync.is_some(),
+        can_angle_snapping: info.angle_snapping.is_some() && angle_register_verified,
+        can_ripple_control: info.ripple_control.is_some(),
+    }
+}
+
+/// Plans exact 17-byte `cmd 0x07` write frame(s) with strict clamping & checksums, without HID I/O.
+pub fn plan_write(
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    param: WriteParam,
+) -> Result<PlannedWrite, ProtocolError> {
+    let sensor = info.sensor_kind.unwrap_or(spec.default_sensor);
+    let caps = write_capabilities(spec, info);
+    let stage_count = info
+        .dpi_stages
+        .as_ref()
+        .map(|s| s.len() as u8)
+        .unwrap_or(8)
+        .clamp(1, 8);
+
+    match param {
+        WriteParam::ActiveDpiStage(stage_1based) => {
+            if stage_1based == 0 || stage_1based > stage_count {
+                return Err(ProtocolError::InvalidParam("DPI stage out of range"));
+            }
+            let idx = stage_1based - 1;
+            let frame = build_write_sealed_byte(FLASH_CURRENT_DPI, idx);
+            Ok(PlannedWrite {
+                summary: format!("CurrentDPI = stage {stage_1based} (idx {idx}) @ 0x0004"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::DpiStageValue { stage, dpi } => {
+            if stage == 0 || stage > stage_count {
+                return Err(ProtocolError::InvalidParam("DPI stage out of range"));
+            }
+            let aligned = align_dpi(sensor, dpi);
+            let rec = encode_dpi_stage(sensor, aligned)
+                .ok_or(ProtocolError::InvalidParam("unsupported DPI for sensor"))?;
+            let wide = rec.len() == 6;
+            let base = if wide {
+                FLASH_DPI_3955
+            } else {
+                FLASH_DPI_LEGACY
+            };
+            let addr = base + u16::from(stage - 1) * (rec.len() as u16);
+            let frame = build_frame(CMD_WRITE_FLASH, addr, rec.len() as u8, &rec);
+            Ok(PlannedWrite {
+                summary: format!("DPI stage {stage} = {aligned} DPI @ 0x{addr:04X} ({sensor:?})"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::PollingRateHz(hz) => {
+            if !caps.polling_rates.contains(&hz) {
+                return Err(ProtocolError::InvalidParam(
+                    "polling rate exceeds hardware limit or unsupported",
+                ));
+            }
+            let code = encode_polling_rate(hz)
+                .ok_or(ProtocolError::InvalidParam("unsupported polling rate"))?;
+            let frame = build_write_sealed_byte(FLASH_REPORT_RATE, code);
+            Ok(PlannedWrite {
+                summary: format!("ReportRate = {hz} Hz (code 0x{code:02X}) @ 0x0000"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: true,
+            })
+        }
+        WriteParam::LodTenthsMm(tenths) => {
+            let code = encode_lod_tenths(sensor, tenths)
+                .ok_or(ProtocolError::InvalidParam("unsupported LOD for sensor"))?;
+            let frame = build_write_sealed_byte(FLASH_LOD, code);
+            Ok(PlannedWrite {
+                summary: format!(
+                    "LOD = {:.1} mm (code 0x{code:02X}) @ 0x000A ({sensor:?})",
+                    f32::from(tenths) / 10.0
+                ),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::SleepSecs(secs) => {
+            if !is_valid_sleep_secs(spec.brand, secs) {
+                return Err(ProtocolError::InvalidParam("unsupported sleep timeout"));
+            }
+            let units = (secs / 10) as u8;
+            let f_sleep = build_write_sealed_byte(FLASH_SLEEP, units);
+            let mut frames = vec![RawFrame::from_slice(&f_sleep)];
+            let summary = if matches!(spec.brand, Brand::Pulsar | Brand::Scyrox) {
+                // Verified in bbb.pulsar.gg `handleSleepTimeChange` & Scyrox S-Center:
+                // sleep writes BOTH 0x00AD (SleepTime) and 0x00B7 (Performance).
+                let f_perf = build_write_sealed_byte(FLASH_SLEEP_ALT, units);
+                frames.push(RawFrame::from_slice(&f_perf));
+                format!("AutoSleep = {secs}s (units {units}) @ 0x00AD + 0x00B7")
+            } else {
+                format!("AutoSleep = {secs}s (units {units}) @ 0x00AD")
+            };
+            Ok(PlannedWrite {
+                summary,
+                frames,
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::DebounceMs(ms) => {
+            if ms > caps.debounce_max_ms {
+                return Err(ProtocolError::InvalidParam("debounce exceeds hardware max"));
+            }
+            let frame = build_write_sealed_byte(FLASH_DEBOUNCE, ms);
+            Ok(PlannedWrite {
+                summary: format!("Debounce = {ms} ms @ 0x00A9"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::MotionSync(enabled) => {
+            let val = u8::from(enabled);
+            let frame = build_write_sealed_byte(FLASH_MOTION_SYNC, val);
+            Ok(PlannedWrite {
+                summary: format!("MotionSync = {enabled} @ 0x00AB"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::AngleSnapping(enabled) => {
+            if spec.brand == Brand::Atk && info.cid_mid == Some((1, 3)) {
+                return Err(ProtocolError::Unsupported(
+                    "angle snapping write disabled on ATK A9",
+                ));
+            }
+            let val = u8::from(enabled);
+            let frame = build_write_sealed_byte(FLASH_ANGLE_SNAP, val);
+            Ok(PlannedWrite {
+                summary: format!("AngleSnapping = {enabled} @ 0x00AF"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::RippleControl(enabled) => {
+            let val = u8::from(enabled);
+            let frame = build_write_sealed_byte(FLASH_RIPPLE, val);
+            Ok(PlannedWrite {
+                summary: format!("RippleControl = {enabled} @ 0x00B1"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+    }
+}
+
 fn send_and_match<T>(
     dev: &HidHandle,
     req: &[u8; FRAME_LEN],
@@ -298,34 +820,309 @@ fn read_flash(dev: &HidHandle, addr: u16, len: u8) -> Option<Vec<u8>> {
     })
 }
 
-fn query_cid_mid(dev: &HidHandle) -> Option<(u8, u8)> {
-    // 1. Prefer `cmd 0x10` (ReadCIDMID) used by Pulsar Bibimbap & ATK HUB.
-    let cidmid_req = build_simple(CMD_READ_CID_MID);
-    if let Some(pair) = send_and_match(dev, &cidmid_req, |frame| {
-        if is_valid_reply(frame, CMD_READ_CID_MID)
-            && frame[2] == 0
-            && frame[5] >= 2
-            && (frame[6] != 0 || frame[7] != 0)
-        {
-            Some((frame[6], frame[7]))
+fn query_identity_and_rate_cap(dev: &HidHandle) -> (Option<(u8, u8)>, Option<u16>) {
+    // 1. Try `cmd 0x01` (Handshake / EncryptionData) first: returns (cid, mid, conn_type) so we
+    //    obtain the exact hardware wired/wireless maximum polling rate directly from the device.
+    let hs_req = build_handshake();
+    let hs = send_and_match(dev, &hs_req, |frame| {
+        if is_valid_reply(frame, CMD_HANDSHAKE) && frame[2] == 0 {
+            let cid_mid = (frame[10] != 0 || frame[11] != 0).then_some((frame[10], frame[11]));
+            let max_hz = decode_max_polling_rate(frame[12]);
+            Some((cid_mid, max_hz))
         } else {
             None
         }
-    }) {
-        return Some(pair);
+    });
+    let (mut cid_mid, max_hz) = hs.unwrap_or((None, None));
+
+    // 2. Fall back to `cmd 0x10` (ReadCIDMID) when handshake didn't yield CID/MID (e.g. ATK).
+    if cid_mid.is_none() {
+        let cidmid_req = build_simple(CMD_READ_CID_MID);
+        cid_mid = send_and_match(dev, &cidmid_req, |frame| {
+            if is_valid_reply(frame, CMD_READ_CID_MID)
+                && frame[2] == 0
+                && frame[5] >= 2
+                && (frame[6] != 0 || frame[7] != 0)
+            {
+                Some((frame[6], frame[7]))
+            } else {
+                None
+            }
+        });
     }
 
-    // 2. Fallback to `cmd 0x01` (Handshake) used by Scyrox 3554 & older Pulsar Nordic firmware.
-    let hs_req = build_handshake();
-    send_and_match(dev, &hs_req, |frame| {
-        if is_valid_reply(frame, CMD_HANDSHAKE)
-            && frame[2] == 0
-            && (frame[10] != 0 || frame[11] != 0)
-        {
-            Some((frame[10], frame[11]))
+    (cid_mid, max_hz)
+}
+
+/// Checks whether a validated `CMD_WRITE_FLASH (0x07)` reply acknowledges `req`.
+///
+/// IMPORTANT: CompX firmware (Pulsar Bibimbap / ATK / Scyrox) acknowledges `cmd 0x07` by echoing
+/// the 17-byte write frame back with `frame[2] == 0x00` (identical to `req`!). Therefore write ACK
+/// matching MUST NOT discard frames equal to `req`.
+pub fn is_write_ack_reply(frame: &[u8], req: &[u8; FRAME_LEN]) -> bool {
+    if !is_valid_reply(frame, CMD_WRITE_FLASH) || frame[2] != 0 {
+        return false;
+    }
+    // Match official `bbb.pulsar.gg` `hs()` (which compares bytes 0..3 of the 16B body ->
+    // frame[1..4]: cmd, status, addr_hi) while also accepting exact addr_lo when echoed.
+    frame[3] == req[3] && (frame[4] == req[4] || frame[4] == 0)
+}
+
+/// Checks whether a freshly read `DriverInfo` matches the hardware target value of `param`.
+/// If hardware readback already equals the target value, we must NEVER report a false write failure.
+pub fn driver_info_matches_param(info: &DriverInfo, spec: &DeviceSpec, param: WriteParam) -> bool {
+    let sensor = info.sensor_kind.unwrap_or(spec.default_sensor);
+    match param {
+        WriteParam::ActiveDpiStage(stage) => info.active_dpi_stage == Some(stage),
+        WriteParam::DpiStageValue { stage, dpi } => {
+            let expected = align_dpi(sensor, dpi);
+            let stage_ok = info
+                .dpi_stages
+                .as_ref()
+                .and_then(|v| v.get(usize::from(stage.saturating_sub(1))))
+                .copied()
+                == Some(expected);
+            let active_ok =
+                info.active_dpi_stage == Some(stage) && info.active_dpi == Some(expected);
+            stage_ok || active_ok
+        }
+        WriteParam::PollingRateHz(hz) => info.polling_rate_hz == Some(hz),
+        WriteParam::LodTenthsMm(tenths) => info
+            .lod_mm
+            .is_some_and(|mm| (mm * 10.0).round() as u8 == tenths),
+        WriteParam::SleepSecs(secs) => info.sleep_secs == Some(secs),
+        WriteParam::DebounceMs(ms) => info.debounce_ms == Some(ms),
+        WriteParam::MotionSync(en) => info.motion_sync == Some(en),
+        WriteParam::AngleSnapping(en) => info.angle_snapping == Some(en),
+        WriteParam::RippleControl(en) => info.ripple_control == Some(en),
+    }
+}
+
+/// Checks `cmd 0x03` (`DeviceOnLine`) and waits while busy (`frame[10] == 1`), matching `bbb.pulsar.gg` `Cs()`.
+fn wait_device_online(dev: &HidHandle, spec: &DeviceSpec) -> Result<(), ProtocolError> {
+    let req = build_simple(CMD_ONLINE);
+    for _ in 0..20 {
+        let reply = send_and_match(dev, &req, |frame| {
+            if is_valid_reply(frame, CMD_ONLINE) && frame[2] == 0 {
+                Some((frame[6] == 1, frame[10] == 1))
+            } else {
+                None
+            }
+        });
+        match reply {
+            Some((_online, true)) => {
+                // Dongle/mouse busy flag set: retry after 10 ms.
+                thread::sleep(Duration::from_millis(10));
+            }
+            Some((true, false)) => return Ok(()),
+            Some((false, false)) => {
+                if spec.connection == ConnectionMode::Wired {
+                    return Ok(());
+                }
+                return Err(ProtocolError::WriteFailed {
+                    stage: "online",
+                    detail: "mouse offline or sleeping",
+                });
+            }
+            None => {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    Err(ProtocolError::WriteFailed {
+        stage: "online",
+        detail: "device busy timeout",
+    })
+}
+
+/// Sends one `CMD_WRITE_FLASH (0x07)` frame directly via `dev.transact` (NOT `send_and_match`,
+/// because CompX firmware echoes the exact 17-byte request frame as its valid ACK!), skipping any
+/// unrelated interleaved input reports (`rx[0] != 0x08 || rx[1] != 0x07`).
+fn send_write_frame_traced(dev: &HidHandle, req: &[u8; FRAME_LEN]) -> WriteTraceStep {
+    let mut rx_frames: Vec<(u64, RawFrame)> = Vec::new();
+    let started = Instant::now();
+    let mut attempts = 0u8;
+
+    for attempt in 1..=3u8 {
+        attempts = attempt;
+        let res = dev.transact(req, 350, |frame| {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            rx_frames.push((elapsed_ms, RawFrame::from_slice(frame)));
+            if is_write_ack_reply(frame, req) {
+                Some(())
+            } else {
+                None
+            }
+        });
+        if res.is_ok() {
+            return WriteTraceStep {
+                tx: RawFrame::from_slice(req),
+                rx_frames,
+                ack_matched: true,
+                attempts,
+            };
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    WriteTraceStep {
+        tx: RawFrame::from_slice(req),
+        rx_frames,
+        ack_matched: false,
+        attempts,
+    }
+}
+
+fn readback_after_write(
+    coll: &HidCollection,
+    spec: &DeviceSpec,
+    needs_reconnect_delay: bool,
+) -> Result<DriverInfo, ProtocolError> {
+    if needs_reconnect_delay {
+        // Polling-rate switches (e.g. 1K <-> 8K) may momentarily reset the wireless/USB link.
+        thread::sleep(Duration::from_millis(200));
+        for attempt in 0..3 {
+            if let Ok(fresh) = read_driver_info(coll, spec)
+                && fresh.polling_rate_hz.is_some()
+            {
+                return Ok(fresh);
+            }
+            // If USB re-enumerated on a new path, locate the matching device collection.
+            if attempt >= 1 {
+                for fresh_coll in enumerate_hid() {
+                    if fresh_coll.vid == coll.vid
+                        && fresh_coll.pid == coll.pid
+                        && collection_matches(&fresh_coll, spec)
+                        && let Ok(fresh) = read_driver_info(&fresh_coll, spec)
+                        && fresh.polling_rate_hz.is_some()
+                    {
+                        return Ok(fresh);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        read_driver_info(coll, spec)
+    } else {
+        thread::sleep(Duration::from_millis(25));
+        match read_driver_info(coll, spec) {
+            Ok(fresh) if fresh.polling_rate_hz.is_some() || fresh.active_dpi.is_some() => Ok(fresh),
+            _ => {
+                thread::sleep(Duration::from_millis(60));
+                read_driver_info(coll, spec)
+            }
+        }
+    }
+}
+
+/// Executes a verified CompX17 write with full TX/RX trace and hardware readback confirmation.
+pub fn write_param_with_trace(
+    coll: &HidCollection,
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    param: WriteParam,
+) -> Result<WriteTraceReport, ProtocolError> {
+    let planned = plan_write(spec, info, param)?;
+    let mut steps = Vec::with_capacity(planned.frames.len());
+    let mut ack_error: Option<String> = None;
+
+    {
+        let dev = HidHandle::open_rw(coll)?;
+        wait_device_online(&dev, spec)?;
+
+        // ATK CompX firmware expects the 10-byte `0x00A9` advanced row read-modify-written as one row.
+        let atk_advanced_offset = if spec.brand == Brand::Atk {
+            match param {
+                WriteParam::DebounceMs(_) => Some(0usize),
+                WriteParam::MotionSync(_) => Some(2),
+                WriteParam::SleepSecs(_) => Some(4),
+                WriteParam::AngleSnapping(_) => Some(6),
+                WriteParam::RippleControl(_) => Some(8),
+                _ => None,
+            }
         } else {
             None
+        };
+
+        if let Some(off) = atk_advanced_offset
+            && let Some(mut row) = read_flash(&dev, FLASH_ADVANCED, 10)
+            && row.len() == 10
+            && let Some(first) = planned.frames.first()
+            && first.as_slice().len() >= 8
+        {
+            let f = first.as_slice();
+            row[off] = f[6];
+            row[off + 1] = f[7];
+            let frame = build_frame(CMD_WRITE_FLASH, FLASH_ADVANCED, 10, &row);
+            let step = send_write_frame_traced(&dev, &frame);
+            if !step.ack_matched {
+                ack_error = Some("ACK timeout on ATK 0x00A9 row write".to_string());
+            }
+            steps.push(step);
+        } else {
+            for raw in &planned.frames {
+                let mut frame = [0u8; FRAME_LEN];
+                frame.copy_from_slice(&raw.as_slice()[..FRAME_LEN]);
+                let step = send_write_frame_traced(&dev, &frame);
+                if !step.ack_matched && ack_error.is_none() {
+                    ack_error = Some(format!("ACK timeout @ 0x{:02X}{:02X}", frame[3], frame[4]));
+                }
+                steps.push(step);
+            }
         }
+        // Handle drops and closes here before settle/readback.
+    }
+
+    let readback_info = readback_after_write(coll, spec, planned.needs_reconnect_delay).ok();
+    let readback_matched = readback_info
+        .as_ref()
+        .is_some_and(|fresh| driver_info_matches_param(fresh, spec, param));
+
+    Ok(WriteTraceReport {
+        planned,
+        steps,
+        ack_error,
+        readback_info,
+        readback_matched,
+    })
+}
+
+/// Executes a verified CompX17 write and reads back fresh `DriverInfo` to confirm hardware state.
+/// Guarantee: if hardware readback confirms the target value, ALWAYS succeeds (never false-fails).
+/// Never modifies battery smoothing cache.
+pub fn write_param_and_readback(
+    coll: &HidCollection,
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    param: WriteParam,
+) -> Result<DriverInfo, ProtocolError> {
+    let report = write_param_with_trace(coll, spec, info, param)?;
+
+    // Authoritative truth is hardware readback: if the mouse now holds the target value,
+    // treat the write as 100% succeeded even if an RF ACK packet was dropped/delayed.
+    if let Some(fresh) = report.readback_info {
+        if report.readback_matched {
+            return Ok(fresh);
+        }
+        if report.ack_error.is_some() {
+            return Err(ProtocolError::WriteFailed {
+                stage: "ack",
+                detail: "no write ACK and readback unchanged",
+            });
+        }
+        return Err(ProtocolError::WriteFailed {
+            stage: "mismatch",
+            detail: "hardware readback did not match target",
+        });
+    }
+
+    Err(ProtocolError::WriteFailed {
+        stage: if report.ack_error.is_some() {
+            "ack"
+        } else {
+            "readback"
+        },
+        detail: "failed to read back hardware state after write",
     })
 }
 
@@ -343,10 +1140,7 @@ fn query_version(dev: &HidHandle, cmd: u8) -> Option<String> {
 
 /// Lightweight battery + charging query ONLY (at most 2 short 17-byte commands: `0x03` + `0x04`).
 /// Opens and immediately closes its own Win32 HID handle.
-pub fn read_battery(
-    coll: &HidCollection,
-    _spec: &DeviceSpec,
-) -> Result<BatteryInfo, ProtocolError> {
+pub fn read_battery(coll: &HidCollection, spec: &DeviceSpec) -> Result<BatteryInfo, ProtocolError> {
     let dev = HidHandle::open_rw(coll)?;
 
     let online_req = build_simple(CMD_ONLINE);
@@ -355,10 +1149,15 @@ pub fn read_battery(
             .map(|(on, addr)| (on, addr, RawFrame::from_slice(&frame[..FRAME_LEN])))
     });
     let (online, device_addr, raw_online) = match online_res {
-        Some((on, addr, raw)) => (Some(on), Some(addr), Some(raw)),
+        Some((on, addr, raw)) => {
+            let clean_addr = (addr != [0, 0, 0]).then_some(addr);
+            (Some(on), clean_addr, Some(raw))
+        }
         None => (None, None, None),
     };
-    if online == Some(false) {
+    // Only wireless dongles report RF-unlinked (`online == Some(false)`) for sleeping mice;
+    // direct USB wired mice may report RF-unlinked while physically connected and charging.
+    if spec.connection == ConnectionMode::Wireless && online == Some(false) {
         return Ok(BatteryInfo::offline(device_addr, raw_online, None));
     }
 
@@ -402,14 +1201,18 @@ pub fn read_driver_info(
         return Ok(info);
     }
 
-    // 1. Identify exact model & sensor codec via CID/MID.
+    // 1. Identify exact model, sensor codec, and hardware max polling rate via Handshake / CID+MID.
     let mut sensor = spec.default_sensor;
-    if let Some((cid, mid)) = query_cid_mid(&dev)
+    let (cid_mid, max_hz) = query_identity_and_rate_cap(&dev);
+    info.cid_mid = cid_mid;
+    info.max_polling_rate_hz = max_hz;
+    if let Some((cid, mid)) = cid_mid
         && let Some((model_name, refined_sensor)) = refine_compx_identity(spec.brand, cid, mid)
     {
         info.detected_model = Some(model_name);
         sensor = refined_sensor;
     }
+    info.sensor_kind = Some(sensor);
 
     // 2. Firmware versions and active profile.
     info.mouse_firmware = query_version(&dev, CMD_MOUSE_FW);
@@ -503,6 +1306,7 @@ pub fn read_driver_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::ProtocolKind;
 
     #[test]
     fn checksum_and_request_frames_match_captures() {
@@ -639,5 +1443,296 @@ mod tests {
             parse_online_with_addr(&linked),
             Some((true, [0x2D, 0x7C, 0xA5]))
         );
+    }
+
+    fn tenz_2_spec_and_info(wired: bool, max_hz: Option<u16>) -> (DeviceSpec, DriverInfo) {
+        let spec = DeviceSpec {
+            vid: 0x3710,
+            pid: if wired { 0x7602 } else { 0x5504 },
+            default_name: "Pulsar TenZ 2.0 Mini Misty Blue",
+            brand: Brand::Pulsar,
+            connection: if wired {
+                ConnectionMode::Wired
+            } else {
+                ConnectionMode::Wireless
+            },
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::Pulsar3955,
+        };
+        let info = DriverInfo {
+            detected_model: Some("Pulsar TenZ 2.0 Mini Misty Blue"),
+            active_dpi: Some(800),
+            active_dpi_stage: Some(2),
+            dpi_stages: Some(vec![400, 800, 1600, 3200, 6400, 12800]),
+            polling_rate_hz: Some(if wired { 1000 } else { 2000 }),
+            lod_mm: Some(0.7),
+            sleep_secs: Some(30),
+            debounce_ms: Some(4),
+            motion_sync: Some(false),
+            angle_snapping: Some(false),
+            ripple_control: Some(false),
+            active_profile: Some(1),
+            mouse_firmware: Some("v5.09".into()),
+            dongle_firmware: Some("v5.08".into()),
+            sensor_kind: Some(SensorKind::Pulsar3955),
+            max_polling_rate_hz: max_hz,
+            cid_mid: Some((87, 107)),
+        };
+        (spec, info)
+    }
+
+    #[test]
+    fn encodes_dpi_records_matching_official_js_and_hardware_captures() {
+        // Pulsar XS-1 (`pulsar x1`, X2H CrazyLight): exact match against all 6 hardware captures
+        assert_eq!(
+            encode_dpi_stage(SensorKind::PulsarX1, 400).unwrap(),
+            vec![0x27, 0x27, 0x00, 0x07]
+        );
+        assert_eq!(
+            encode_dpi_stage(SensorKind::PulsarX1, 800).unwrap(),
+            vec![0x4F, 0x4F, 0x00, 0xB7]
+        );
+        assert_eq!(
+            encode_dpi_stage(SensorKind::PulsarX1, 1600).unwrap(),
+            vec![0x9F, 0x9F, 0x00, 0x17]
+        );
+        assert_eq!(
+            encode_dpi_stage(SensorKind::PulsarX1, 3200).unwrap(),
+            vec![0x3F, 0x3F, 0x44, 0x93]
+        );
+        assert_eq!(
+            encode_dpi_stage(SensorKind::PulsarX1, 6400).unwrap(),
+            vec![0x7F, 0x7F, 0x88, 0xCF]
+        );
+        assert_eq!(
+            encode_dpi_stage(SensorKind::PulsarX1, 12800).unwrap(),
+            vec![0x37, 0x37, 0x22, 0xC5]
+        );
+        // High-range >30000 (dpiEx = 0x33) round-trips cleanly
+        let high = encode_dpi_stage(SensorKind::PulsarX1, 32000).unwrap();
+        assert_eq!(decode_dpi_stage(SensorKind::PulsarX1, &high), Some(32000));
+
+        // Pulsar XS-2 (`3955`, TenZ 2.0): exact match against official sensor.json (step = 1)
+        assert_eq!(
+            encode_dpi_stage(SensorKind::Pulsar3955, 400).unwrap(),
+            vec![0x8F, 0x01, 0x8F, 0x01, 0x00, 0x35]
+        );
+        assert_eq!(
+            encode_dpi_stage(SensorKind::Pulsar3955, 1600).unwrap(),
+            vec![0x3F, 0x06, 0x3F, 0x06, 0x00, 0xCB]
+        );
+        // Fine 10-step & 1-step precision on TenZ 2.0
+        for &dpi in &[50u32, 790, 800, 810, 815, 1650, 42000] {
+            let rec = encode_dpi_stage(SensorKind::Pulsar3955, dpi).unwrap();
+            assert_eq!(decode_dpi_stage(SensorKind::Pulsar3955, &rec), Some(dpi));
+        }
+
+        // Scyrox 3955 high-band 50,000 DPI matches `scyrox-v8s-testing.md` capture
+        assert_eq!(
+            encode_dpi_stage(SensorKind::Scyrox3955, 50000).unwrap(),
+            vec![0xA7, 0x61, 0xA7, 0x61, 0x11, 0x34]
+        );
+
+        // 50-step sensor clamping & stepping
+        assert_eq!(align_dpi(SensorKind::Pulsar3950, 810), 800);
+        assert_eq!(align_dpi(SensorKind::Pulsar3950, 830), 850);
+        assert_eq!(step_dpi(SensorKind::Pulsar3950, 800, 1), 850);
+        assert_eq!(step_dpi(SensorKind::Pulsar3955, 800, 1), 810);
+        assert_eq!(step_dpi(SensorKind::Pulsar3955, 800, -1), 790);
+        assert_eq!(step_dpi(SensorKind::PulsarX1, 10000, 1), 10050);
+        assert_eq!(step_dpi(SensorKind::PulsarX1, 10050, -1), 10000);
+    }
+
+    #[test]
+    fn plans_exact_17b_write_frames_matching_bbb_pulsar_gg_js() {
+        let (spec, info) = tenz_2_spec_and_info(false, Some(8000));
+
+        // 1. Polling rate 2000 Hz (`_i(2000)` -> addr 0x0000, sealed [0x10, 0x45], csum 0xEF)
+        let poll = plan_write(&spec, &info, WriteParam::PollingRateHz(2000)).unwrap();
+        assert!(poll.needs_reconnect_delay);
+        assert_eq!(poll.frames.len(), 1);
+        assert_eq!(
+            poll.frames[0].as_slice(),
+            &[
+                0x08, 0x07, 0x00, 0x00, 0x00, 0x02, 0x10, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF
+            ]
+        );
+        assert!(is_valid_reply(poll.frames[0].as_slice(), CMD_WRITE_FLASH));
+
+        // 2. Active DPI stage 2 -> 0-based index 1 (`wi(1)` -> addr 0x0004, [0x01, 0x54], csum 0xEB)
+        let stg = plan_write(&spec, &info, WriteParam::ActiveDpiStage(2)).unwrap();
+        assert_eq!(
+            stg.frames[0].as_slice(),
+            &[
+                0x08, 0x07, 0x00, 0x00, 0x04, 0x02, 0x01, 0x54, 0, 0, 0, 0, 0, 0, 0, 0, 0xEB
+            ]
+        );
+
+        // 3. Stage 2 DPI = 810 (`Mi(1, 810)` -> addr 0x1B06, [0x29, 0x03, 0x29, 0x03, 0x00, 0xFD], csum 0xCA)
+        let dpi = plan_write(
+            &spec,
+            &info,
+            WriteParam::DpiStageValue { stage: 2, dpi: 810 },
+        )
+        .unwrap();
+        assert_eq!(
+            dpi.frames[0].as_slice(),
+            &[
+                0x08, 0x07, 0x00, 0x1B, 0x06, 0x06, 0x29, 0x03, 0x29, 0x03, 0x00, 0xFD, 0, 0, 0, 0,
+                0xCA
+            ]
+        );
+
+        // 4. LOD 0.7..=1.7 mm (11 stops on Pulsar3955) + 0.7/1.0/2.0 mm on PulsarX1
+        let lod = plan_write(&spec, &info, WriteParam::LodTenthsMm(17)).unwrap();
+        assert_eq!(
+            lod.frames[0].as_slice()[3..8],
+            [0x00, 0x0A, 0x02, 11, 0x55 - 11]
+        );
+        assert!(is_valid_reply(lod.frames[0].as_slice(), CMD_WRITE_FLASH));
+        assert_eq!(encode_lod_tenths(SensorKind::PulsarX1, 7), Some(0x03));
+        assert_eq!(encode_lod_tenths(SensorKind::PulsarX1, 10), Some(0x01));
+        assert_eq!(encode_lod_tenths(SensorKind::PulsarX1, 20), Some(0x02));
+
+        // 5. Pulsar Auto Sleep = 30s double-writes BOTH 0x00AD and 0x00B7 (`units = 3`)
+        let sleep = plan_write(&spec, &info, WriteParam::SleepSecs(30)).unwrap();
+        assert_eq!(sleep.frames.len(), 2);
+        assert_eq!(
+            sleep.frames[0].as_slice()[3..8],
+            [0x00, 0xAD, 0x02, 0x03, 0x52]
+        );
+        assert_eq!(
+            sleep.frames[1].as_slice()[3..8],
+            [0x00, 0xB7, 0x02, 0x03, 0x52]
+        );
+        assert!(is_valid_reply(sleep.frames[0].as_slice(), CMD_WRITE_FLASH));
+        assert!(is_valid_reply(sleep.frames[1].as_slice(), CMD_WRITE_FLASH));
+
+        // 6. Debounce 4 ms @ 0x00A9; >15 ms rejected
+        let deb = plan_write(&spec, &info, WriteParam::DebounceMs(4)).unwrap();
+        assert_eq!(
+            deb.frames[0].as_slice()[3..8],
+            [0x00, 0xA9, 0x02, 0x04, 0x51]
+        );
+        assert!(plan_write(&spec, &info, WriteParam::DebounceMs(16)).is_err());
+
+        // 7. Sensor switches @ 0x00AB, 0x00AF, 0x00B1
+        let ms = plan_write(&spec, &info, WriteParam::MotionSync(true)).unwrap();
+        assert_eq!(
+            ms.frames[0].as_slice()[3..8],
+            [0x00, 0xAB, 0x02, 0x01, 0x54]
+        );
+        let ang = plan_write(&spec, &info, WriteParam::AngleSnapping(true)).unwrap();
+        assert_eq!(
+            ang.frames[0].as_slice()[3..8],
+            [0x00, 0xAF, 0x02, 0x01, 0x54]
+        );
+        let rip = plan_write(&spec, &info, WriteParam::RippleControl(true)).unwrap();
+        assert_eq!(
+            rip.frames[0].as_slice()[3..8],
+            [0x00, 0xB1, 0x02, 0x01, 0x54]
+        );
+
+        // 8. Wired 1K hardware cap blocks 2000/4000/8000 Hz writes
+        let (wired_spec, wired_info) = tenz_2_spec_and_info(true, Some(1000));
+        assert!(plan_write(&wired_spec, &wired_info, WriteParam::PollingRateHz(1000)).is_ok());
+        assert!(plan_write(&wired_spec, &wired_info, WriteParam::PollingRateHz(2000)).is_err());
+
+        // 9. All 3 6-byte `0x1B00` 3955 sensors unlock native 1-DPI precision (`±1` & `±10`)
+        assert_eq!(dpi_fine_step(SensorKind::Pulsar3955), Some(1));
+        assert_eq!(dpi_fine_step(SensorKind::Scyrox3955), Some(1));
+        assert_eq!(dpi_fine_step(SensorKind::AtkPaw3955Master), Some(1));
+        assert_eq!(align_dpi(SensorKind::Scyrox3955, 783), 783);
+        assert_eq!(align_dpi(SensorKind::Scyrox3955, 42_001), 42_002);
+        assert_eq!(step_dpi_by(SensorKind::Scyrox3955, 42_000, 1), 42_002);
+        assert_eq!(step_dpi_by(SensorKind::Scyrox3955, 42_002, -1), 42_000);
+        assert_eq!(align_dpi(SensorKind::AtkPaw3955Master, 813), 813);
+        let s3955_rec = encode_dpi_stage(SensorKind::Scyrox3955, 783).unwrap();
+        assert_eq!(
+            decode_dpi_stage(SensorKind::Scyrox3955, &s3955_rec),
+            Some(783)
+        );
+        let atk_master_rec = encode_dpi_stage(SensorKind::AtkPaw3955Master, 813).unwrap();
+        assert_eq!(
+            decode_dpi_stage(SensorKind::AtkPaw3955Master, &atk_master_rec),
+            Some(813)
+        );
+
+        // 10. Exact 17B echo of `cmd 0x07` MUST be accepted as a valid write ACK (root cause fix!)
+        let mut req_stage = [0u8; FRAME_LEN];
+        req_stage.copy_from_slice(stg.frames[0].as_slice());
+        assert!(is_write_ack_reply(&req_stage, &req_stage));
+        // Unrelated notification frame (e.g. cmd 0x0A StatusChanged) must be skipped, not matched
+        let notify = build_frame(0x0A, 0x0000, 1, &[0x01]);
+        assert!(!is_write_ack_reply(&notify, &req_stage));
+        // Non-zero status byte (0x01 error) must be rejected
+        let mut err_ack = req_stage;
+        err_ack[2] = 0x01;
+        err_ack[16] = checksum(&err_ack[..16]);
+        assert!(!is_write_ack_reply(&err_ack, &req_stage));
+
+        // 11. Hardware readback matcher confirms target parameter accurately
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::ActiveDpiStage(2)
+        ));
+        assert!(!driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::ActiveDpiStage(4)
+        ));
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::DpiStageValue { stage: 2, dpi: 800 }
+        ));
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::PollingRateHz(2000)
+        ));
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::LodTenthsMm(7)
+        ));
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::SleepSecs(30)
+        ));
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::DebounceMs(4)
+        ));
+        assert!(driver_info_matches_param(
+            &info,
+            &spec,
+            WriteParam::MotionSync(false)
+        ));
+    }
+
+    #[test]
+    fn steps_dpi_by_coarse_and_fine_deltas_with_clamping() {
+        assert_eq!(dpi_fine_step(SensorKind::Pulsar3955), Some(1));
+        assert_eq!(dpi_fine_step(SensorKind::PulsarX1), None);
+        assert_eq!(dpi_fine_step(SensorKind::Pulsar3950), None);
+        assert_eq!(dpi_fine_step(SensorKind::AtkUltra), None);
+
+        // 1-DPI sensor (Pulsar 3955): supports ±1 and ±10 with strict [50, 42000] clamping.
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 780, -10), 770);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 780, -1), 779);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 780, 1), 781);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 780, 10), 790);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 55, -10), 50);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 50, -1), 50);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 41_995, 10), 42_000);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3955, 42_000, 1), 42_000);
+
+        // Multi-range 10/50-step sensors stay aligned to hardware steps.
+        assert_eq!(step_dpi_by(SensorKind::PulsarX1, 10_000, 10), 10_050);
+        assert_eq!(step_dpi_by(SensorKind::Pulsar3950, 800, 50), 850);
     }
 }

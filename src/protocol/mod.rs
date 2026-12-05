@@ -11,7 +11,7 @@ pub mod scyrox64;
 use std::fmt;
 
 use crate::hid::{HidCollection, HidError};
-use crate::registry::{Brand, ConnectionMode, DeviceSpec, ProtocolKind};
+use crate::registry::{Brand, ConnectionMode, DeviceSpec, ProtocolKind, SensorKind};
 
 /// Fixed-size zero-heap raw HID reply snapshot captured during `read_battery()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,13 +112,102 @@ pub struct DriverInfo {
     pub mouse_firmware: Option<String>,
     /// Dongle / receiver firmware version string (e.g. `v2.25`).
     pub dongle_firmware: Option<String>,
+    /// Refined sensor codec resolved at runtime via CID/MID (or spec default for CompX17).
+    pub sensor_kind: Option<SensorKind>,
+    /// Hardware maximum polling rate in Hz reported by handshake (`cmd 0x01` byte 12).
+    pub max_polling_rate_hz: Option<u16>,
+    /// Runtime `(CID, MID)` identity when reported by the device.
+    pub cid_mid: Option<(u8, u8)>,
 }
 
-/// Errors returned by protocol queries.
+/// High-frequency mouse parameter write request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteParam {
+    /// Switch active DPI stage (1-based: `1..=stage_count`).
+    ActiveDpiStage(u8),
+    /// Modify the DPI value of `stage` (1-based) to `dpi` (clamped & step-aligned to hardware).
+    DpiStageValue { stage: u8, dpi: u32 },
+    /// Set report/polling rate in Hz (`125 | 250 | 500 | 1000 | 2000 | 4000 | 8000`).
+    PollingRateHz(u16),
+    /// Set lift-off distance in tenths of a millimetre (e.g. `7` = `0.7 mm`, `20` = `2.0 mm`).
+    LodTenthsMm(u8),
+    /// Set auto-sleep timeout in seconds.
+    SleepSecs(u16),
+    /// Set key debounce time in milliseconds.
+    DebounceMs(u8),
+    /// Toggle Motion Sync.
+    MotionSync(bool),
+    /// Toggle Angle Snapping (linear / straight-line correction).
+    AngleSnapping(bool),
+    /// Toggle Ripple Control.
+    RippleControl(bool),
+}
+
+/// Hardware-verified writable capabilities for a connected mouse.
+/// Protocols or fields not 100% verified stay read-only (`writable == false`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteCaps {
+    pub writable: bool,
+    pub dpi_min: u32,
+    pub dpi_max: u32,
+    /// Step size for the Flyout coarse `-` / `+` buttons (`10` for 1-step/10-step sensors, `50` for 50-step).
+    pub dpi_button_step: u32,
+    /// Optional fine step size (e.g. `Some(1)` for hardware 1-DPI sensors like Pulsar 3955).
+    pub dpi_fine_step: Option<u32>,
+    /// Legal polling rates in Hz (filtered by hardware wired/wireless capability).
+    pub polling_rates: Vec<u16>,
+    /// Legal LOD heights in tenths of mm (e.g. `7..=17` for Pulsar 3955, `[7, 10, 20]` for XS-1/3950).
+    pub lod_tenths_mm: Vec<u8>,
+    /// Legal auto-sleep timeout presets in seconds.
+    pub sleep_secs: Vec<u16>,
+    /// Preset debounce values in ms shown as pills, plus hardware upper bound.
+    pub debounce_presets_ms: Vec<u8>,
+    pub debounce_max_ms: u8,
+    pub can_motion_sync: bool,
+    pub can_angle_snapping: bool,
+    pub can_ripple_control: bool,
+}
+
+/// One planned write transaction (exact wire frames ready for `--set-dry-run` inspection or send).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedWrite {
+    pub summary: String,
+    pub frames: Vec<RawFrame>,
+    /// True for operations (like polling-rate changes) that may briefly reset the RF/USB link.
+    pub needs_reconnect_delay: bool,
+}
+
+/// One captured raw RX frame observed during `--verify-write` diagnostics.
+#[derive(Clone, Debug)]
+pub struct WriteTraceStep {
+    pub tx: RawFrame,
+    pub rx_frames: Vec<(u64, RawFrame)>,
+    pub ack_matched: bool,
+    pub attempts: u8,
+}
+
+/// Full diagnostic trace returned by `write_param_with_trace()` (used by `--verify-write`).
+#[derive(Clone, Debug)]
+pub struct WriteTraceReport {
+    pub planned: PlannedWrite,
+    pub steps: Vec<WriteTraceStep>,
+    pub ack_error: Option<String>,
+    pub readback_info: Option<DriverInfo>,
+    pub readback_matched: bool,
+}
+
+/// Errors returned by protocol queries and writes.
 #[derive(Debug, Clone)]
 pub enum ProtocolError {
     Hid(HidError),
     InvalidReply(&'static str),
+    InvalidParam(&'static str),
+    Unsupported(&'static str),
+    /// Structured write failure carrying a concise stage tag (`online`, `ack`, `readback`, `mismatch`).
+    WriteFailed {
+        stage: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl From<HidError> for ProtocolError {
@@ -132,6 +221,9 @@ impl fmt::Display for ProtocolError {
         match self {
             Self::Hid(e) => write!(f, "{e}"),
             Self::InvalidReply(msg) => write!(f, "invalid protocol reply: {msg}"),
+            Self::InvalidParam(msg) => write!(f, "invalid parameter: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
+            Self::WriteFailed { stage, detail } => write!(f, "write failed [{stage}]: {detail}"),
         }
     }
 }
@@ -189,5 +281,80 @@ pub fn read_driver_info(
         ProtocolKind::Compx17 => compx17::read_driver_info(coll, spec),
         ProtocolKind::Scyrox64 => scyrox64::read_driver_info(coll, spec),
         ProtocolKind::Nordic54 => nordic54::read_driver_info(coll, spec),
+    }
+}
+
+/// Aligns `dpi` to the hardware-representable step and `[min, max]` bounds for `protocol` + `sensor`.
+pub fn align_dpi_for_device(protocol: ProtocolKind, sensor: SensorKind, dpi: u32) -> u32 {
+    match protocol {
+        ProtocolKind::Compx17 => compx17::align_dpi(sensor, dpi),
+        ProtocolKind::Scyrox64 => scyrox64::align_dpi(dpi),
+        ProtocolKind::Nordic54 => nordic54::align_dpi(dpi),
+    }
+}
+
+/// Steps `current` DPI by signed `delta` (`-10`, `-1`, `+1`, `+10`, `-50`, `+50`) according to
+/// the exact hardware step resolution of `protocol` + `sensor`.
+pub fn step_dpi_for_device(
+    protocol: ProtocolKind,
+    sensor: SensorKind,
+    current: u32,
+    delta: i32,
+) -> u32 {
+    match protocol {
+        ProtocolKind::Compx17 => compx17::step_dpi_by(sensor, current, delta),
+        ProtocolKind::Scyrox64 => scyrox64::step_dpi_by(current, delta),
+        ProtocolKind::Nordic54 => nordic54::step_dpi_by(current, delta),
+    }
+}
+
+/// Returns the hardware-verified writable capabilities for `spec` + `info` across all 3 protocols.
+pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
+    match spec.protocol {
+        ProtocolKind::Compx17 => compx17::write_capabilities(spec, info),
+        ProtocolKind::Scyrox64 => scyrox64::write_capabilities(spec, info),
+        ProtocolKind::Nordic54 => nordic54::write_capabilities(spec, info),
+    }
+}
+
+/// Builds the exact wire frame(s) for `param` without sending anything over HID (`--set-dry-run`).
+pub fn plan_write(
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    param: WriteParam,
+) -> Result<PlannedWrite, ProtocolError> {
+    match spec.protocol {
+        ProtocolKind::Compx17 => compx17::plan_write(spec, info, param),
+        ProtocolKind::Scyrox64 => scyrox64::plan_write(spec, info, param),
+        ProtocolKind::Nordic54 => nordic54::plan_write(spec, info, param),
+    }
+}
+
+/// Executes a verified hardware write and reads back live `DriverInfo` from the mouse to confirm.
+/// Does NOT touch battery smoothing cache.
+pub fn write_param_and_readback(
+    coll: &HidCollection,
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    param: WriteParam,
+) -> Result<DriverInfo, ProtocolError> {
+    match spec.protocol {
+        ProtocolKind::Compx17 => compx17::write_param_and_readback(coll, spec, info, param),
+        ProtocolKind::Scyrox64 => scyrox64::write_param_and_readback(coll, spec, info, param),
+        ProtocolKind::Nordic54 => nordic54::write_param_and_readback(coll, spec, info, param),
+    }
+}
+
+/// Executes a verified hardware write while recording every TX/RX frame for `--verify-write`.
+pub fn write_param_with_trace(
+    coll: &HidCollection,
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    param: WriteParam,
+) -> Result<WriteTraceReport, ProtocolError> {
+    match spec.protocol {
+        ProtocolKind::Compx17 => compx17::write_param_with_trace(coll, spec, info, param),
+        ProtocolKind::Scyrox64 => scyrox64::write_param_with_trace(coll, spec, info, param),
+        ProtocolKind::Nordic54 => nordic54::write_param_with_trace(coll, spec, info, param),
     }
 }

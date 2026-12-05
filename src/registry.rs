@@ -18,10 +18,11 @@ pub enum ConnectionMode {
 }
 
 impl ConnectionMode {
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, lang: crate::i18n::Lang) -> &'static str {
+        let tr = crate::i18n::strings(lang);
         match self {
-            Self::Wireless => "2.4G 无线",
-            Self::Wired => "有线 USB",
+            Self::Wireless => tr.conn_wireless,
+            Self::Wired => tr.conn_wired,
         }
     }
 }
@@ -906,6 +907,10 @@ pub const fn lookup_pulsar_cid_mid(cid: u8, mid: u8) -> Option<(&'static str, Se
             "Pulsar ZywOo The Chosen Mouse Gen.3",
             SensorKind::Pulsar3955,
         )),
+        // Additional verified 2026 XS-2 / 3955 MIDs from official `bbb.pulsar.gg/cMouse/cfg.json`
+        111 | 113..=115 | 121 | 141..=145 | 148..=149 | 152..=160 => {
+            Some(("Pulsar XS-2 Series", SensorKind::Pulsar3955))
+        }
         68 | 69 | 100 => Some((
             "Pulsar ZywOo The Chosen Mouse Gen.2",
             SensorKind::Pulsar3950,

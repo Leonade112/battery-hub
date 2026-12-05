@@ -11,7 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::registry::ProtocolKind;
+use crate::registry::{
+    Brand, ConnectionMode, ProtocolKind, VID_ATK, VID_COMPX, VID_PULSAR, VID_SCYROX_V2,
+};
 
 /// Disconnect / gap threshold after which cached baseline resets (30 minutes).
 pub const RESET_GAP_SECS: u64 = 1800;
@@ -30,6 +32,19 @@ pub struct CachedBattery {
     pub level_ts: u64,
     pub seen_ts: u64,
     pub name: Option<String>,
+    /// Whether the mouse was charging at the last persisted reading (prevents discharging dwell
+    /// time or idle-skip gaps from being credited as charging ramp time upon cable plug-in).
+    pub charging: bool,
+}
+
+/// Lightweight sibling descriptor used to unify wired & wireless cache keys of one physical mouse.
+#[derive(Clone, Copy, Debug)]
+pub struct SiblingEndpoint<'a> {
+    pub key: &'a str,
+    pub brand: Brand,
+    pub protocol: ProtocolKind,
+    pub connection: ConnectionMode,
+    pub online: bool,
 }
 
 /// Builds a stable per-mouse cache key.
@@ -42,6 +57,131 @@ pub fn make_device_key(addr: Option<[u8; 3]>, vid: u16, pid: u16) -> String {
         return format!("addr_{a0:02x}{a1:02x}{a2:02x}");
     }
     format!("{vid:04x}_{pid:04x}")
+}
+
+fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
+    if let Some(name) = entry.name.as_deref() {
+        let lower = name.to_ascii_lowercase();
+        let hit = match brand {
+            Brand::Pulsar => {
+                lower.contains("pulsar")
+                    || lower.contains("tenz")
+                    || lower.contains("x2")
+                    || lower.contains("xlite")
+                    || lower.contains("feinmann")
+                    || lower.contains("zywoo")
+                    || lower.contains("susanto")
+            }
+            Brand::Scyrox => lower.contains("scyrox"),
+            Brand::Atk => lower.contains("atk") || lower.contains("vxe") || lower.contains("vgn"),
+        };
+        if hit {
+            return true;
+        }
+    }
+    let k = entry.key.to_ascii_lowercase();
+    match brand {
+        Brand::Pulsar => k.starts_with(&format!("{VID_PULSAR:04x}_")),
+        Brand::Scyrox => {
+            k.starts_with(&format!("{VID_SCYROX_V2:04x}_"))
+                || k.starts_with(&format!("{VID_COMPX:04x}_"))
+        }
+        Brand::Atk => k.starts_with(&format!("{VID_ATK:04x}_")),
+    }
+}
+
+fn unique_key<'a>(iter: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut found: Option<&'a str> = None;
+    for k in iter {
+        match found {
+            None => found = Some(k),
+            Some(prev) if prev == k => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
+/// Resolves the canonical cache key for an endpoint so wired and wireless modes of the same
+/// physical mouse share one smoothing baseline even when wired USB omits the 3-byte RF address
+/// (or uses a distinct wired PID such as `3710:7602` / `395A:000F`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_canonical_key(
+    addr: Option<[u8; 3]>,
+    vid: u16,
+    pid: u16,
+    brand: Brand,
+    protocol: ProtocolKind,
+    connection: ConnectionMode,
+    remembered_key: Option<&str>,
+    siblings: &[SiblingEndpoint<'_>],
+    cache: &BatteryCache,
+) -> String {
+    if let Some([a0, a1, a2]) = addr
+        && (a0 != 0 || a1 != 0 || a2 != 0)
+    {
+        return format!("addr_{a0:02x}{a1:02x}{a2:02x}");
+    }
+
+    if connection == ConnectionMode::Wired {
+        // 1. Prefer the unique offline wireless sibling of the same (brand, protocol): when a
+        //    mouse switches from its 2.4G dongle to USB cable, its dongle drops offline immediately.
+        if let Some(k) = unique_key(
+            siblings
+                .iter()
+                .filter(|s| {
+                    s.brand == brand
+                        && s.protocol == protocol
+                        && s.connection == ConnectionMode::Wireless
+                        && !s.online
+                })
+                .map(|s| s.key),
+        ) {
+            return k.to_string();
+        }
+        // 2. Fallback to the unique wireless sibling of the same (brand, protocol) even if the
+        //    dongle has not yet reported RF-unlinked during the hot-plug transition window.
+        if let Some(k) = unique_key(
+            siblings
+                .iter()
+                .filter(|s| {
+                    s.brand == brand
+                        && s.protocol == protocol
+                        && s.connection == ConnectionMode::Wireless
+                })
+                .map(|s| s.key),
+        ) {
+            return k.to_string();
+        }
+        // 3. Previously linked key for this (vid, pid) in the current session.
+        if let Some(k) = remembered_key {
+            return k.to_string();
+        }
+        // 4. Cold-start / dongle-unplugged fallback: match the unique persisted `addr_*` or
+        //    same-brand entry in `battery_cache.txt`.
+        if let Some(k) = unique_key(
+            cache
+                .entries
+                .iter()
+                .filter(|e| e.key.starts_with("addr_") && cache_entry_matches_brand(e, brand))
+                .map(|e| e.key.as_str()),
+        ) {
+            return k.to_string();
+        }
+        if let Some(k) = unique_key(
+            cache
+                .entries
+                .iter()
+                .filter(|e| cache_entry_matches_brand(e, brand))
+                .map(|e| e.key.as_str()),
+        ) {
+            return k.to_string();
+        }
+    } else if let Some(k) = remembered_key {
+        return k.to_string();
+    }
+
+    make_device_key(None, vid, pid)
 }
 
 /// Resolves the raw unsmoothed target percentage from protocol outputs.
@@ -79,8 +219,8 @@ pub fn smooth_battery_level(
         return (target, now_ts);
     };
 
-    // Clock rollback or disconnect/idle gap > 30 minutes -> reset baseline cleanly.
-    if now_ts < prev.seen_ts || now_ts.saturating_sub(prev.seen_ts) > RESET_GAP_SECS {
+    // Clock rollback -> reset baseline cleanly.
+    if now_ts < prev.seen_ts {
         return (target, now_ts);
     }
 
@@ -89,18 +229,27 @@ pub fn smooth_battery_level(
         return (0, now_ts);
     }
 
-    let elapsed_level = now_ts.saturating_sub(prev.level_ts);
-
     if charging {
-        // Never drop while charging inside the 30-min window; cap upward jump rate.
+        // Transition `not charging -> charging` (cable just plugged in):
+        // NEVER apply the 30-min reset (idle-skip must not cause an instant jump to 99% spiked
+        // charging terminal voltage) and NEVER credit prior discharging dwell time
+        // (`now_ts - prev.level_ts`) as charging gain. Anchor the charging ramp clock to `now_ts`.
+        if !prev.charging {
+            return (prev.level, now_ts);
+        }
+
+        // Continuing charge session: never drop, and rate-limit strictly by elapsed charging time.
         if target <= prev.level {
             return (prev.level, prev.level_ts);
         }
-        if elapsed_level < HOLD_WINDOW_SECS {
+        let elapsed_charge = now_ts.saturating_sub(prev.level_ts);
+        if elapsed_charge < HOLD_WINDOW_SECS {
             return (prev.level, prev.level_ts);
         }
         let max_cap = if raw_percent == Some(100) { 100 } else { 99 };
-        let allowed_gain = (CHARGE_RATE_PCT_PER_SEC * (elapsed_level as f64)).round() as u8;
+        let allowed_gain = (CHARGE_RATE_PCT_PER_SEC * (elapsed_charge as f64))
+            .round()
+            .min(100.0) as u8;
         let max_up = prev.level.saturating_add(allowed_gain).min(max_cap);
         let next = target.min(max_up);
         if next != prev.level {
@@ -109,14 +258,29 @@ pub fn smooth_battery_level(
             (prev.level, prev.level_ts)
         }
     } else {
-        // On battery (including right after unplugging): never rise ("只跌不涨").
+        // On battery after a genuine disconnect / external wall-charger gap > 30 minutes:
+        // open-circuit resting voltage is trustworthy, so reset the baseline cleanly.
+        if now_ts.saturating_sub(prev.seen_ts) > RESET_GAP_SECS {
+            return (target, now_ts);
+        }
+
+        // Just unplugged (`charging -> not charging`): never rise on post-charge float voltage
+        // ("只跌不涨"), and anchor the discharge clock to `now_ts`.
+        if prev.charging {
+            return (prev.level, now_ts);
+        }
+
+        // Continuing on battery: never rise ("只跌不涨"), rate-limit sudden voltage dips.
         if target >= prev.level {
             return (prev.level, prev.level_ts);
         }
+        let elapsed_level = now_ts.saturating_sub(prev.level_ts);
         if elapsed_level < HOLD_WINDOW_SECS {
             return (prev.level, prev.level_ts);
         }
-        let allowed_drop = (DISCHARGE_RATE_PCT_PER_SEC * (elapsed_level as f64)).round() as u8;
+        let allowed_drop = (DISCHARGE_RATE_PCT_PER_SEC * (elapsed_level as f64))
+            .round()
+            .min(100.0) as u8;
         let min_down = prev.level.saturating_sub(allowed_drop);
         let next = target.max(min_down);
         if next != prev.level {
@@ -153,7 +317,7 @@ impl BatteryCache {
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            let parts: Vec<&str> = line.splitn(5, ',').map(str::trim).collect();
+            let parts: Vec<&str> = line.splitn(6, ',').map(str::trim).collect();
             if parts.len() < 3 {
                 continue;
             }
@@ -183,6 +347,9 @@ impl BatteryCache {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let charging = parts
+                .get(5)
+                .is_some_and(|s| *s == "1" || s.eq_ignore_ascii_case("true"));
 
             if let Some(existing) = entries
                 .iter_mut()
@@ -191,6 +358,7 @@ impl BatteryCache {
                 existing.level = level;
                 existing.level_ts = level_ts;
                 existing.seen_ts = seen_ts;
+                existing.charging = charging;
                 if name.is_some() {
                     existing.name = name;
                 }
@@ -201,6 +369,7 @@ impl BatteryCache {
                     level_ts,
                     seen_ts,
                     name,
+                    charging,
                 });
             }
         }
@@ -208,21 +377,14 @@ impl BatteryCache {
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# battery_hub cache: key,level,level_ts,seen_ts,name\n");
+        let mut out =
+            String::from("# battery_hub cache: key,level,level_ts,seen_ts,name,charging\n");
         for e in &self.entries {
-            if let Some(name) = &e.name {
-                let clean = sanitize_field(name);
-                if !clean.is_empty() {
-                    out.push_str(&format!(
-                        "{},{},{},{},{}\n",
-                        e.key, e.level, e.level_ts, e.seen_ts, clean
-                    ));
-                    continue;
-                }
-            }
+            let clean = e.name.as_deref().map(sanitize_field).unwrap_or_default();
+            let chg = u8::from(e.charging);
             out.push_str(&format!(
-                "{},{},{},{}\n",
-                e.key, e.level, e.level_ts, e.seen_ts
+                "{},{},{},{},{},{}\n",
+                e.key, e.level, e.level_ts, e.seen_ts, clean, chg
             ));
         }
         out
@@ -239,12 +401,14 @@ impl BatteryCache {
         level_ts: u64,
         seen_ts: u64,
         name: Option<&str>,
+        charging: bool,
     ) {
         let clean_name = name.map(sanitize_field).filter(|s| !s.is_empty());
         if let Some(existing) = self.entries.iter_mut().find(|e| e.key == key) {
             existing.level = level.min(100);
             existing.level_ts = level_ts;
             existing.seen_ts = seen_ts;
+            existing.charging = charging;
             if clean_name.is_some() {
                 existing.name = clean_name;
             }
@@ -255,6 +419,7 @@ impl BatteryCache {
                 level_ts,
                 seen_ts,
                 name: clean_name,
+                charging,
             });
         }
     }
@@ -370,61 +535,160 @@ mod tests {
         let (lvl, lts) = smooth_battery_level(None, 99, Some(95), true, 1000);
         assert_eq!((lvl, lts), (99, 1000));
 
-        // 2. Real TenZ 2.0 scenario: on battery at 71%, plugged into USB 20s later (4194 mV -> target 99%)
-        let prev = CachedBattery {
+        // 2. Real TenZ 2.0 scenario: on battery at 71% for 25 minutes (level_ts=1000, seen_ts=2400),
+        //    plugged into USB at t=2500 (4194 mV -> target 99%): MUST NOT credit prior discharging
+        //    dwell time as charging gain, and anchors level_ts=2500!
+        let prev_discharging = CachedBattery {
             key: "addr_2d7ca5".into(),
             level: 71,
             level_ts: 1000,
-            seen_ts: 1000,
+            seen_ts: 2400,
             name: Some("TenZ 2.0".into()),
+            charging: false,
         };
-        let (lvl, lts) = smooth_battery_level(Some(&prev), 99, Some(95), true, 1020);
-        assert_eq!(lvl, 71);
-        assert_eq!(lts, 1000); // level_ts stays anchored so subsequent ticks accumulate elapsed time
+        let (lvl, lts) = smooth_battery_level(Some(&prev_discharging), 99, Some(95), true, 2500);
+        assert_eq!((lvl, lts), (71, 2500));
 
-        // 3. After 120s of charging: max rise = round(0.028 * 120) = 3% -> 74%
-        let (lvl, lts) = smooth_battery_level(Some(&prev), 99, Some(95), true, 1120);
-        assert_eq!(lvl, 74);
-        assert_eq!(lts, 1120);
+        // 3. After 20s of charging: still within 60s hold window -> holds 71% anchored at 2500
+        let prev_charging = CachedBattery {
+            key: "addr_2d7ca5".into(),
+            level: 71,
+            level_ts: 2500,
+            seen_ts: 2500,
+            name: Some("TenZ 2.0".into()),
+            charging: true,
+        };
+        let (lvl, lts) = smooth_battery_level(Some(&prev_charging), 99, Some(95), true, 2520);
+        assert_eq!((lvl, lts), (71, 2500));
 
-        // 4. Unplugged 30s later with 4122 mV float voltage (target 100%, charging=false):
-        //    must NOT rise ("只跌不涨")!
+        // 4. After 120s of actual charging: max rise = round(0.028 * 120) = 3% -> 74%
+        let (lvl, lts) = smooth_battery_level(Some(&prev_charging), 99, Some(95), true, 2620);
+        assert_eq!((lvl, lts), (74, 2620));
+
+        // 5. Unplugged 30s later with 4122 mV float voltage (target 100%, charging=false):
+        //    must NOT rise ("只跌不涨"), and anchors discharge clock to 2650!
         let prev_charged = CachedBattery {
             key: "addr_2d7ca5".into(),
             level: 74,
-            level_ts: 1120,
-            seen_ts: 1120,
+            level_ts: 2620,
+            seen_ts: 2620,
             name: None,
+            charging: true,
         };
-        let (lvl, lts) = smooth_battery_level(Some(&prev_charged), 100, Some(100), false, 1150);
-        assert_eq!(lvl, 74);
-        assert_eq!(lts, 1120);
+        let (lvl, lts) = smooth_battery_level(Some(&prev_charged), 100, Some(100), false, 2650);
+        assert_eq!((lvl, lts), (74, 2650));
 
-        // Even 10 minutes later on battery, if voltage still reads higher (85%), must NOT rise
-        let (lvl, lts) = smooth_battery_level(Some(&prev_charged), 85, Some(85), false, 1720);
-        assert_eq!(lvl, 74);
-        assert_eq!(lts, 1120);
+        // On battery 10 minutes later, if voltage still reads higher (85%), must NOT rise
+        let prev_on_bat = CachedBattery {
+            key: "addr_2d7ca5".into(),
+            level: 74,
+            level_ts: 2650,
+            seen_ts: 2650,
+            name: None,
+            charging: false,
+        };
+        let (lvl, lts) = smooth_battery_level(Some(&prev_on_bat), 85, Some(85), false, 3250);
+        assert_eq!((lvl, lts), (74, 2650));
 
-        // 5. Normal discharge drop after 10 minutes (600s): max drop = round(0.014 * 600) = 8%
-        let (lvl, lts) = smooth_battery_level(Some(&prev_charged), 70, Some(70), false, 1720);
-        assert_eq!(lvl, 70);
-        assert_eq!(lts, 1720);
+        // 6. Normal discharge drop after 10 minutes (600s): max drop = round(0.014 * 600) = 8%
+        let (lvl, lts) = smooth_battery_level(Some(&prev_on_bat), 70, Some(70), false, 3250);
+        assert_eq!((lvl, lts), (70, 3250));
 
         // Sudden large voltage dip after only 60s -> clamped to -1%
-        let (lvl, lts) = smooth_battery_level(Some(&prev_charged), 50, Some(50), false, 1180);
-        assert_eq!(lvl, 73);
-        assert_eq!(lts, 1180);
+        let (lvl, lts) = smooth_battery_level(Some(&prev_on_bat), 50, Some(50), false, 2710);
+        assert_eq!((lvl, lts), (73, 2710));
 
-        // 6. Wall charger reconnect after > 30 minutes (seen_ts gap = 1801s) -> resets baseline to 100%
+        // 7. Wall charger reconnect on battery after > 30 minutes (seen_ts gap = 1801s) -> resets to 100%
         let (lvl, lts) =
-            smooth_battery_level(Some(&prev_charged), 100, Some(100), false, 1120 + 1801);
-        assert_eq!(lvl, 100);
-        assert_eq!(lts, 1120 + 1801);
+            smooth_battery_level(Some(&prev_on_bat), 100, Some(100), false, 2650 + 1801);
+        assert_eq!((lvl, lts), (100, 2650 + 1801));
 
-        // 7. Critical 0% on battery passes through immediately
-        let (lvl, lts) = smooth_battery_level(Some(&prev_charged), 0, Some(0), false, 1140);
-        assert_eq!(lvl, 0);
-        assert_eq!(lts, 1140);
+        // 8. Critical 0% on battery passes through immediately
+        let (lvl, lts) = smooth_battery_level(Some(&prev_on_bat), 0, Some(0), false, 2670);
+        assert_eq!((lvl, lts), (0, 2670));
+    }
+
+    #[test]
+    fn wireless_75_after_idle_gap_plugged_into_4194mv_charger_locks_at_75_and_ramps_smoothly() {
+        // Mouse was last seen wirelessly at 75% (not charging), then PC sat idle for 45 minutes
+        // (2700s > RESET_GAP_SECS) so background polling was skipped; user suddenly plugs in USB
+        // cable and mouse reports charging=true, 4194 mV (target=99%, raw=95%).
+        let prev = CachedBattery {
+            key: "addr_4c7665".into(),
+            level: 75,
+            level_ts: 10_000,
+            seen_ts: 10_000,
+            name: Some("Pulsar TenZ 2.0 Mini Misty Blue".into()),
+            charging: false,
+        };
+        let plug_ts = 10_000 + 2_700;
+        let (lvl_plug, lts_plug) = smooth_battery_level(Some(&prev), 99, Some(95), true, plug_ts);
+        assert!(
+            (75..=76).contains(&lvl_plug),
+            "expected locked 75~76% on plug-in, got {lvl_plug}%"
+        );
+        assert_eq!(lvl_plug, 75);
+        assert_eq!(lts_plug, plug_ts);
+
+        // 60 seconds into charging: climbs smoothly by +2% to 77% (never jumps to 99%)
+        let charging_state = CachedBattery {
+            level: lvl_plug,
+            level_ts: lts_plug,
+            seen_ts: plug_ts,
+            charging: true,
+            ..prev
+        };
+        let (lvl_60s, lts_60s) =
+            smooth_battery_level(Some(&charging_state), 99, Some(95), true, plug_ts + 60);
+        assert_eq!((lvl_60s, lts_60s), (77, plug_ts + 60));
+    }
+
+    #[test]
+    fn wired_without_rf_addr_shares_canonical_key_with_wireless_sibling_and_cache() {
+        let mut cache = BatteryCache::default();
+        cache.upsert(
+            "addr_4c7665",
+            75,
+            10_000,
+            10_000,
+            Some("Pulsar TenZ 2.0 Mini Misty Blue"),
+            false,
+        );
+
+        // Case A: Offline 2.4G dongle sibling in current poll -> wired 3710:7602 inherits addr_4c7665
+        let siblings = [SiblingEndpoint {
+            key: "addr_4c7665",
+            brand: Brand::Pulsar,
+            protocol: ProtocolKind::Compx17,
+            connection: ConnectionMode::Wireless,
+            online: false,
+        }];
+        let key_with_sibling = resolve_canonical_key(
+            None,
+            VID_PULSAR,
+            0x7602,
+            Brand::Pulsar,
+            ProtocolKind::Compx17,
+            ConnectionMode::Wired,
+            None,
+            &siblings,
+            &cache,
+        );
+        assert_eq!(key_with_sibling, "addr_4c7665");
+
+        // Case B: All-zero RF address on wired USB with dongle unplugged -> falls back to unique Pulsar cache key
+        let key_from_cache = resolve_canonical_key(
+            Some([0, 0, 0]),
+            VID_PULSAR,
+            0x7602,
+            Brand::Pulsar,
+            ProtocolKind::Compx17,
+            ConnectionMode::Wired,
+            None,
+            &[],
+            &cache,
+        );
+        assert_eq!(key_from_cache, "addr_4c7665");
     }
 
     #[test]
@@ -436,8 +700,9 @@ mod tests {
             1700000100,
             1700000200,
             Some("TenZ 2.0 Mini"),
+            true,
         );
-        cache.upsert("395a_000d", 61, 1700000000, 1700000200, None);
+        cache.upsert("395a_000d", 61, 1700000000, 1700000200, None, false);
 
         let text = cache.serialize();
         let parsed = BatteryCache::parse_str(&text);
@@ -447,15 +712,22 @@ mod tests {
         assert_eq!(e1.level_ts, 1700000100);
         assert_eq!(e1.seen_ts, 1700000200);
         assert_eq!(e1.name.as_deref(), Some("TenZ 2.0 Mini"));
+        assert!(e1.charging);
 
-        // Also accepts minimal 3-column format (`key,level,timestamp`) + comments/blank lines
-        let legacy = "# comment\n\n3710_5504, 82, 1700000500\nbad,line\n";
+        let e_scyrox = parsed.get("395a_000d").unwrap();
+        assert!(!e_scyrox.charging);
+
+        // Also accepts minimal 3-column and legacy 5-column formats + comments/blank lines
+        let legacy = "# comment\n\n3710_5504, 82, 1700000500\naddr_4c7665,75,1000,1200,Pulsar TenZ 2.0\nbad,line\n";
         let parsed2 = BatteryCache::parse_str(legacy);
-        assert_eq!(parsed2.entries.len(), 1);
+        assert_eq!(parsed2.entries.len(), 2);
         let e2 = parsed2.get("3710_5504").unwrap();
         assert_eq!(
-            (e2.level, e2.level_ts, e2.seen_ts),
-            (82, 1700000500, 1700000500)
+            (e2.level, e2.level_ts, e2.seen_ts, e2.charging),
+            (82, 1700000500, 1700000500, false)
         );
+        let e3 = parsed2.get("addr_4c7665").unwrap();
+        assert_eq!(e3.name.as_deref(), Some("Pulsar TenZ 2.0"));
+        assert!(!e3.charging);
     }
 }

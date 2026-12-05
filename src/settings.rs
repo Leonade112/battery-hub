@@ -1,6 +1,7 @@
 //! Minimal plain-text user settings (`settings.txt`, zero serde/JSON) + HKCU autostart helper.
 //!
-//! Stores display mode (`widget` | `tray`) and poll interval (`5` | `10` | `15` minutes).
+//! Stores display mode (`widget` | `tray`), poll interval (`5` | `10` | `15` minutes), and UI
+//! language (`zh` | `en`).
 //! Autostart writes strictly to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` so the app
 //! launches with normal desktop user privileges (zero UAC/UIPI elevation conflicts).
 
@@ -13,6 +14,8 @@ use windows::Win32::System::Registry::{
     RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::w;
+
+use crate::i18n::Lang;
 
 /// Supported background polling intervals in minutes.
 pub const DEFAULT_POLL_INTERVAL_MINS: u32 = 10;
@@ -40,24 +43,35 @@ pub const fn normalize_poll_interval_mins(mins: u32) -> u32 {
 pub struct AppSettings {
     pub display_mode: DisplayMode,
     pub poll_interval_mins: u32,
+    pub language: Lang,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self {
-            display_mode: DisplayMode::TaskbarWidget,
-            poll_interval_mins: DEFAULT_POLL_INTERVAL_MINS,
-        }
+        Self::default_with_lang(Lang::Zh)
     }
 }
 
 impl AppSettings {
+    pub const fn default_with_lang(language: Lang) -> Self {
+        Self {
+            display_mode: DisplayMode::TaskbarWidget,
+            poll_interval_mins: DEFAULT_POLL_INTERVAL_MINS,
+            language,
+        }
+    }
+
     pub const fn poll_interval_ms(self) -> u32 {
         normalize_poll_interval_mins(self.poll_interval_mins) * 60 * 1000
     }
 
+    #[cfg(test)]
     pub fn parse_str(content: &str) -> Self {
-        let mut settings = Self::default();
+        Self::parse_str_with_default(content, Lang::Zh)
+    }
+
+    pub fn parse_str_with_default(content: &str, default_lang: Lang) -> Self {
+        let mut settings = Self::default_with_lang(default_lang);
         let cleaned = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         for raw_line in cleaned.lines() {
             let line = raw_line.trim();
@@ -82,6 +96,10 @@ impl AppSettings {
                 && let Ok(mins) = v.trim().parse::<u32>()
             {
                 settings.poll_interval_mins = normalize_poll_interval_mins(mins);
+            } else if (key.eq_ignore_ascii_case("language") || key.eq_ignore_ascii_case("lang"))
+                && let Some(lang) = Lang::parse(v)
+            {
+                settings.language = lang;
             }
         }
         settings
@@ -93,15 +111,17 @@ impl AppSettings {
             DisplayMode::TrayIconOnly => "tray",
         };
         let mins = normalize_poll_interval_mins(self.poll_interval_mins);
+        let lang = self.language.code();
         format!(
-            "# battery_hub settings (display_mode=widget|tray, poll_interval_mins=5|10|15)\ndisplay_mode={mode}\npoll_interval_mins={mins}\n"
+            "# battery_hub settings (display_mode=widget|tray, poll_interval_mins=5|10|15, language=zh|en)\ndisplay_mode={mode}\npoll_interval_mins={mins}\nlanguage={lang}\n"
         )
     }
 
     pub fn load_file(path: &Path) -> Self {
+        let sys_lang = Lang::detect_system();
         match fs::read_to_string(path) {
-            Ok(text) => Self::parse_str(&text),
-            Err(_) => Self::default(),
+            Ok(text) => Self::parse_str_with_default(&text, sys_lang),
+            Err(_) => Self::default_with_lang(sys_lang),
         }
     }
 
@@ -225,32 +245,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_serializes_display_mode_and_poll_interval() {
+    fn parses_and_serializes_display_mode_poll_interval_and_language() {
         let def = AppSettings::parse_str("");
         assert_eq!(def.display_mode, DisplayMode::TaskbarWidget);
         assert_eq!(def.poll_interval_mins, 10);
+        assert_eq!(def.language, Lang::Zh);
         assert_eq!(def.poll_interval_ms(), 600_000);
+
+        // Falls back to supplied system-detected default when `language=` is absent
+        let def_en = AppSettings::parse_str_with_default("display_mode=widget\n", Lang::En);
+        assert_eq!(def_en.language, Lang::En);
 
         let custom = AppSettings {
             display_mode: DisplayMode::TrayIconOnly,
             poll_interval_mins: 5,
+            language: Lang::En,
         };
         let s = custom.serialize();
         let roundtrip = AppSettings::parse_str(&s);
         assert_eq!(roundtrip, custom);
         assert_eq!(roundtrip.poll_interval_ms(), 300_000);
 
-        let raw = "\u{FEFF}# comment\n\ndisplay_mode = TRAY\npoll_interval_mins = 15\n";
+        let raw =
+            "\u{FEFF}# comment\n\ndisplay_mode = TRAY\npoll_interval_mins = 15\nlanguage = EN-US\n";
         let p = AppSettings::parse_str(raw);
         assert_eq!(p.display_mode, DisplayMode::TrayIconOnly);
         assert_eq!(p.poll_interval_mins, 15);
+        assert_eq!(p.language, Lang::En);
         assert_eq!(p.poll_interval_ms(), 900_000);
 
-        // Unsupported poll interval safely falls back to 10 minutes
-        assert_eq!(
-            AppSettings::parse_str("poll_interval_mins=99").poll_interval_mins,
-            10
+        // Unsupported poll interval / language safely falls back
+        let bad = AppSettings::parse_str_with_default(
+            "poll_interval_mins=99\nlanguage=unknown\n",
+            Lang::En,
         );
+        assert_eq!(bad.poll_interval_mins, 10);
+        assert_eq!(bad.language, Lang::En);
 
         // Quoted HKCU Run command handles spaces safely
         assert_eq!(

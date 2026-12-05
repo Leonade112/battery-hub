@@ -11,6 +11,7 @@ mod battery_state;
 mod console;
 mod flyout;
 mod hid;
+mod i18n;
 mod icon;
 mod protocol;
 mod registry;
@@ -23,17 +24,20 @@ use std::env;
 use std::process::ExitCode;
 
 use crate::battery_state::{
-    BatteryCache, default_cache_path, make_device_key, now_unix_secs, resolve_target_percent,
-    smooth_battery_level,
+    BatteryCache, SiblingEndpoint, default_cache_path, make_device_key, now_unix_secs,
+    resolve_canonical_key, resolve_target_percent, smooth_battery_level,
 };
 use crate::hid::{HidCollection, enumerate_hid};
+use crate::i18n::Lang;
 use crate::protocol::{
-    BatteryInfo, DriverInfo, collection_matches, read_battery, read_driver_info,
+    BatteryInfo, DriverInfo, WriteParam, collection_matches, plan_write, read_battery,
+    read_driver_info, write_capabilities, write_param_with_trace,
 };
 use crate::registry::{
-    CustomDevice, DeviceSpec, ProtocolKind, is_known_mouse_vendor, load_custom_devices_next_to_exe,
-    resolve_device,
+    Brand, ConnectionMode, CustomDevice, DeviceSpec, ProtocolKind, SensorKind,
+    is_known_mouse_vendor, load_custom_devices_next_to_exe, resolve_device,
 };
+use crate::settings::{AppSettings, default_settings_path};
 
 macro_rules! outln {
     () => {
@@ -50,21 +54,18 @@ macro_rules! eoutln {
     };
 }
 
-fn print_usage() {
+fn print_usage(lang: Lang) {
+    let tr = i18n::strings(lang);
     outln!("battery_hub (Win32 Native HID & System Tray)");
     outln!();
-    outln!("用法:");
-    outln!("  battery_hub                   默认启动系统托盘常驻模式（无黑框，10 分钟防休眠轮询）");
-    outln!(
-        "  battery_hub --tray-diag       托盘诊断模式（打印 HICON、NIM_ADD、GetLastError 及 GUID/uID 模式）"
-    );
-    outln!(
-        "  battery_hub --probe [--all]   扫描本机自定义 UsagePage (0xFF00~0xFFFF) 及目标鼠标 Vendor HID 通道"
-    );
-    outln!(
-        "  battery_hub --once [--raw]    单次采集白名单与 custom_devices.txt 鼠标（--raw 打印逐字节解析）"
-    );
-    outln!("  battery_hub --help            显示此帮助信息");
+    outln!("{}", tr.cli_usage_heading);
+    outln!("{}", tr.cli_usage_default);
+    outln!("{}", tr.cli_usage_tray_diag);
+    outln!("{}", tr.cli_usage_probe);
+    outln!("{}", tr.cli_usage_once);
+    outln!("{}", tr.cli_usage_set_dry_run);
+    outln!("{}", tr.cli_usage_verify_write);
+    outln!("{}", tr.cli_usage_help);
 }
 
 fn is_probe_candidate(c: &HidCollection, custom: &[CustomDevice], show_all: bool) -> bool {
@@ -82,7 +83,8 @@ fn is_probe_candidate(c: &HidCollection, custom: &[CustomDevice], show_all: bool
     vendor_page || known_vendor_channel
 }
 
-fn run_probe(show_all: bool) {
+fn run_probe(show_all: bool, lang: Lang) {
+    let tr = i18n::strings(lang);
     let custom = load_custom_devices_next_to_exe();
     let mut colls = enumerate_hid();
     colls.sort_by(|a, b| {
@@ -102,14 +104,11 @@ fn run_probe(show_all: bool) {
         .collect();
 
     outln!(
-        "=== HID 通道探测 (--probe{})：共扫描 {} 个集合，匹配 {} 个（外置自定义设备 {} 条）===",
-        if show_all { " --all" } else { "" },
-        colls.len(),
-        matched.len(),
-        custom.len()
+        "{}",
+        i18n::format_probe_banner(show_all, colls.len(), matched.len(), custom.len(), lang)
     );
     if matched.is_empty() {
-        outln!("未发现符合条件的 Vendor / 目标鼠标 HID 通道。");
+        outln!("{}", tr.probe_none);
         return;
     }
 
@@ -121,21 +120,21 @@ fn run_probe(show_all: bool) {
         let whitelist_tag = match resolve_device(c.vid, c.pid, &custom) {
             Some(resolved) => {
                 let channel_ok = if collection_matches(c, &resolved.spec) {
-                    "匹配控制通道"
+                    tr.probe_match_ctrl
                 } else {
-                    "同设备其他集合"
+                    tr.probe_other_coll
                 };
                 let src = if resolved.is_custom {
-                    "自定义"
+                    tr.probe_src_custom
                 } else {
-                    "白名单"
+                    tr.probe_src_builtin
                 };
                 format!(
                     " [{src}: {} | {:?} | {}]",
                     resolved.display_name, resolved.spec.protocol, channel_ok
                 )
             }
-            None if is_known_mouse_vendor(c.vid) => " [已知鼠标厂商·未入表PID]".to_string(),
+            None if is_known_mouse_vendor(c.vid) => tr.probe_known_vendor_unlisted.to_string(),
             None => String::new(),
         };
 
@@ -165,18 +164,11 @@ fn run_probe(show_all: bool) {
     }
 }
 
-fn format_sleep(secs: u16) -> String {
-    if secs >= 60 && secs.is_multiple_of(60) {
-        format!("{} 分钟 ({}s)", secs / 60, secs)
-    } else {
-        format!("{secs} 秒")
-    }
-}
-
-fn format_bool(v: Option<bool>) -> &'static str {
+fn format_bool(v: Option<bool>, lang: Lang) -> &'static str {
+    let tr = i18n::strings(lang);
     match v {
-        Some(true) => "开启",
-        Some(false) => "关闭",
+        Some(true) => tr.cli_bool_on,
+        Some(false) => tr.cli_bool_off,
         None => "N/A",
     }
 }
@@ -189,40 +181,42 @@ fn format_hex(bytes: &[u8]) -> String {
         .join(" ")
 }
 
-fn print_raw_battery_details(spec: &DeviceSpec, bat: &BatteryInfo, verbose_raw: bool) {
+fn print_raw_battery_details(spec: &DeviceSpec, bat: &BatteryInfo, verbose_raw: bool, lang: Lang) {
+    let tr = i18n::strings(lang);
     if let Some(raw) = &bat.raw_battery {
         let slice = raw.as_slice();
-        outln!("    原始电量包: [{}B] {}", slice.len(), format_hex(slice));
+        outln!(
+            "{} [{}B] {}",
+            tr.once_raw_battery_label,
+            slice.len(),
+            format_hex(slice)
+        );
         if verbose_raw && spec.protocol == ProtocolKind::Compx17 && slice.len() >= 17 {
-            let mv = u16::from_be_bytes([slice[8], slice[9]]);
+            let tail_hex = format_hex(&slice[10..16]);
             outln!(
-                "              └─ [0]ID=0x{:02X} [1]Cmd=0x{:02X} [2]St=0x{:02X} [5]Len={} | [6]固件%={}(0x{:02X}) [7]充电={} [8..9]电压={}mV(0x{:02X}{:02X}) | [10..15]={} | [16]Sum=0x{:02X}",
-                slice[0],
-                slice[1],
-                slice[2],
-                slice[5],
-                slice[6],
-                slice[6],
-                slice[7],
-                mv,
-                slice[8],
-                slice[9],
-                format_hex(&slice[10..16]),
-                slice[16]
+                "{}",
+                i18n::format_compx_raw_breakdown(slice, &tail_hex, lang)
             );
         }
     }
     if verbose_raw {
         if let Some(raw_on) = &bat.raw_online {
             let slice = raw_on.as_slice();
-            outln!("    原始在线包: [{}B] {}", slice.len(), format_hex(slice));
+            outln!(
+                "{} [{}B] {}",
+                tr.once_raw_online_label,
+                slice.len(),
+                format_hex(slice)
+            );
         }
         if let Some(addr) = bat.device_addr {
             outln!(
-                "    设备地址  : {:02X}:{:02X}:{:02X}  (Bibimbap localStorage 键名: bat_{:02x}{:02x}{:02x})",
+                "{} {:02X}:{:02X}:{:02X}  ({}: bat_{:02x}{:02x}{:02x})",
+                tr.once_device_addr_label,
                 addr[0],
                 addr[1],
                 addr[2],
+                tr.once_bibimbap_key_label,
                 addr[0],
                 addr[1],
                 addr[2]
@@ -241,7 +235,9 @@ fn print_mouse_report(
     battery: Result<BatteryInfo, protocol::ProtocolError>,
     driver: Result<DriverInfo, protocol::ProtocolError>,
     verbose_raw: bool,
+    lang: Lang,
 ) {
+    let tr = i18n::strings(lang);
     let driver_ref = driver.as_ref().ok();
     let display_name = driver_ref
         .and_then(|d| d.detected_model)
@@ -256,13 +252,15 @@ fn print_mouse_report(
         spec.protocol
     );
     outln!(
-        "    连接方式 : {}  (通道 UP=0x{:04X}:0x{:04X}, {})",
-        spec.connection.label(),
+        "{} {}  ({} UP=0x{:04X}:0x{:04X}, {})",
+        tr.once_conn_label,
+        spec.connection.label(lang),
+        tr.once_channel_word,
         coll.usage_page,
         coll.usage,
         coll.interface
             .map(|i| format!("MI_{i:02X}"))
-            .unwrap_or_else(|| "单接口".to_string())
+            .unwrap_or_else(|| tr.once_single_iface.to_string())
     );
 
     match &battery {
@@ -276,49 +274,42 @@ fn print_mouse_report(
                 .percent
                 .map(|p| format!("{p}%"))
                 .unwrap_or_else(|| "N/A".to_string());
-            let curve_pct = bat
-                .voltage_percent
-                .map(|vp| format!(", 电压曲线={vp}%"))
-                .unwrap_or_default();
-            let chg = match bat.charging {
-                Some(true) => "充电中",
-                Some(false) => "未充电（电池供电）",
-                None => "未知",
-            };
-            let mv = bat
-                .voltage_mv
-                .map(|v| format!(" | 电压: {v} mV"))
-                .unwrap_or_default();
-            outln!("    在线状态 : 在线");
-            outln!("    电量状态 : {shown}（平滑显示；固件Byte6={raw_pct}{curve_pct}）| {chg}{mv}");
-            print_raw_battery_details(spec, bat, verbose_raw);
+            outln!("{} {}", tr.once_status_label, tr.once_status_online);
+            outln!(
+                "{} {}",
+                tr.once_battery_label,
+                i18n::format_once_battery_detail(
+                    &shown,
+                    &raw_pct,
+                    bat.voltage_percent,
+                    bat.charging,
+                    bat.voltage_mv,
+                    lang
+                )
+            );
+            print_raw_battery_details(spec, bat, verbose_raw, lang);
         }
         Ok(bat) => {
-            let cached_str = smoothed_percent
-                .map(|p| format!("上次缓存 {p}%"))
-                .unwrap_or_else(|| "N/A".to_string());
-            outln!("    在线状态 : 休眠 / 未连接（接收器在线，未主动唤醒鼠标）");
-            outln!("    电量状态 : {cached_str}");
-            print_raw_battery_details(spec, bat, verbose_raw);
+            let cached_str = i18n::format_cached_percent_cli(smoothed_percent, lang);
+            outln!("{} {}", tr.once_status_label, tr.once_status_sleeping);
+            outln!("{} {cached_str}", tr.once_battery_label);
+            print_raw_battery_details(spec, bat, verbose_raw, lang);
         }
         Err(err) => {
-            outln!("    在线状态 : 读取失败 ({err})");
+            outln!("{} {} ({err})", tr.once_status_label, tr.once_read_failed);
         }
     }
 
     match driver {
         Ok(info) => {
-            let dpi_line = match (info.active_dpi, info.active_dpi_stage, &info.dpi_stages) {
-                (Some(dpi), Some(stage), Some(all)) => {
-                    let list = all
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" / ");
-                    format!("{dpi} DPI（第 {stage}/{} 档：[{}]）", all.len(), list)
-                }
-                (Some(dpi), _, _) => format!("{dpi} DPI"),
-                _ => "N/A".to_string(),
+            let dpi_line = match info.active_dpi {
+                Some(dpi) => i18n::format_dpi_cli(
+                    dpi,
+                    info.active_dpi_stage,
+                    info.dpi_stages.as_deref(),
+                    lang,
+                ),
+                None => "N/A".to_string(),
             };
             let polling = info
                 .polling_rate_hz
@@ -330,7 +321,7 @@ fn print_mouse_report(
                 .unwrap_or_else(|| "N/A".to_string());
             let sleep = info
                 .sleep_secs
-                .map(format_sleep)
+                .map(|s| i18n::format_sleep_cli(s, lang))
                 .unwrap_or_else(|| "N/A".to_string());
             let debounce = info
                 .debounce_ms
@@ -340,36 +331,36 @@ fn print_mouse_report(
                 .active_profile
                 .map(|p| format!("Profile {p}"))
                 .unwrap_or_else(|| "N/A".to_string());
-            let fw = match (
+            let fw = i18n::format_firmware_cli(
                 info.mouse_firmware.as_deref(),
                 info.dongle_firmware.as_deref(),
-            ) {
-                (Some(m), Some(d)) => format!("鼠标 {m} / 接收器 {d}"),
-                (Some(m), None) => format!("鼠标 {m}"),
-                (None, Some(d)) => format!("接收器 {d}"),
-                (None, None) => "N/A".to_string(),
-            };
-
-            outln!("    当前 DPI : {dpi_line}");
-            outln!("    回报率   : {polling}");
-            outln!("    LOD 高度 : {lod}");
-            outln!("    休眠时间 : {sleep}");
-            outln!("    按键去抖 : {debounce}");
-            outln!(
-                "    传感器项 : MotionSync={} | 直线修正={} | 波纹控制={}",
-                format_bool(info.motion_sync),
-                format_bool(info.angle_snapping),
-                format_bool(info.ripple_control)
+                lang,
             );
-            outln!("    配置/固件: {profile} | {fw}");
+
+            outln!("{} {dpi_line}", tr.once_dpi_label);
+            outln!("{} {polling}", tr.once_polling_label);
+            outln!("{} {lod}", tr.once_lod_label);
+            outln!("{} {sleep}", tr.once_sleep_label);
+            outln!("{} {debounce}", tr.once_debounce_label);
+            outln!(
+                "{} MotionSync={} | {}={} | {}={}",
+                tr.once_sensor_label,
+                format_bool(info.motion_sync, lang),
+                tr.once_angle_label,
+                format_bool(info.angle_snapping, lang),
+                tr.once_ripple_label,
+                format_bool(info.ripple_control, lang)
+            );
+            outln!("{} {profile} | {fw}", tr.once_profile_fw_label);
         }
         Err(err) => {
-            outln!("    驱动参数 : 读取失败 ({err})");
+            outln!("{} {} ({err})", tr.once_driver_label, tr.once_read_failed);
         }
     }
 }
 
-fn run_once(verbose_raw: bool) {
+fn run_once(verbose_raw: bool, lang: Lang) {
+    let tr = i18n::strings(lang);
     let custom = load_custom_devices_next_to_exe();
     let cache_path = default_cache_path();
     let mut cache = BatteryCache::load_file(&cache_path);
@@ -405,20 +396,17 @@ fn run_once(verbose_raw: bool) {
     }
 
     outln!(
-        "=== 白名单无线鼠标单次采集 (--once{})：发现 {} 台设备 ===",
-        if verbose_raw { " --raw" } else { "" },
-        targets.len()
+        "{}",
+        i18n::format_once_banner(verbose_raw, targets.len(), lang)
     );
     if targets.is_empty() {
-        outln!("未检测到已连接的白名单鼠标或接收器。");
-        outln!(
-            "提示：如已插上新设备，请先运行 `battery_hub --probe` 查看 VID/PID，或写入同目录 `custom_devices.txt`。"
-        );
+        outln!("{}", tr.once_none);
+        outln!("{}", tr.once_hint);
         return;
     }
 
-    let mut cache_dirty = false;
-    for (idx, (coll, spec, base_name, is_custom)) in targets.iter().enumerate() {
+    let mut raw_polls = Vec::with_capacity(targets.len());
+    for (coll, spec, base_name, is_custom) in &targets {
         // Strictly separated calls: each opens and immediately closes its own Win32 HID handle.
         let battery = read_battery(coll, spec);
         let is_online = matches!(&battery, Ok(b) if b.online);
@@ -427,10 +415,63 @@ fn run_once(verbose_raw: bool) {
         } else {
             Ok(DriverInfo::default())
         };
+        raw_polls.push((
+            *coll,
+            *spec,
+            base_name.as_str(),
+            *is_custom,
+            battery,
+            driver,
+        ));
+    }
 
+    let sibling_keys: Vec<_> = raw_polls
+        .iter()
+        .filter(|(_, spec, ..)| spec.connection == ConnectionMode::Wireless)
+        .map(|(coll, spec, _, _, battery, _)| {
+            let (addr, online) = match battery {
+                Ok(b) => (b.device_addr, b.online),
+                Err(_) => (None, false),
+            };
+            (
+                make_device_key(addr, coll.vid, coll.pid),
+                spec.brand,
+                spec.protocol,
+                spec.connection,
+                online,
+            )
+        })
+        .collect();
+    let sibling_refs: Vec<SiblingEndpoint<'_>> = sibling_keys
+        .iter()
+        .map(|(k, brand, protocol, connection, online)| SiblingEndpoint {
+            key: k.as_str(),
+            brand: *brand,
+            protocol: *protocol,
+            connection: *connection,
+            online: *online,
+        })
+        .collect();
+
+    raw_polls.sort_by_key(|r| matches!(r.4, Ok(ref b) if b.charging == Some(true)));
+
+    let mut cache_dirty = false;
+    for (idx, (coll, spec, base_name, is_custom, battery, driver)) in
+        raw_polls.into_iter().enumerate()
+    {
         let smoothed = match &battery {
             Ok(bat) if bat.online => {
-                let key = make_device_key(bat.device_addr, coll.vid, coll.pid);
+                let key = resolve_canonical_key(
+                    bat.device_addr,
+                    coll.vid,
+                    coll.pid,
+                    spec.brand,
+                    spec.protocol,
+                    spec.connection,
+                    None,
+                    &sibling_refs,
+                    &cache,
+                );
                 let charging = bat.charging.unwrap_or(false);
                 let target = resolve_target_percent(
                     spec.protocol,
@@ -442,8 +483,8 @@ fn run_once(verbose_raw: bool) {
                     let prev = cache.get(&key).cloned();
                     let (lvl, lvl_ts) =
                         smooth_battery_level(prev.as_ref(), t, bat.percent, charging, now);
-                    let persist_name = if *is_custom {
-                        Some(base_name.as_str())
+                    let persist_name = if is_custom {
+                        Some(base_name)
                     } else {
                         driver
                             .as_ref()
@@ -451,13 +492,23 @@ fn run_once(verbose_raw: bool) {
                             .and_then(|d| d.detected_model)
                             .or(bat.detected_model)
                     };
-                    cache.upsert(&key, lvl, lvl_ts, now, persist_name);
+                    cache.upsert(&key, lvl, lvl_ts, now, persist_name, charging);
                     cache_dirty = true;
                     lvl
                 })
             }
             Ok(bat) => {
-                let key = make_device_key(bat.device_addr, coll.vid, coll.pid);
+                let key = resolve_canonical_key(
+                    bat.device_addr,
+                    coll.vid,
+                    coll.pid,
+                    spec.brand,
+                    spec.protocol,
+                    spec.connection,
+                    None,
+                    &sibling_refs,
+                    &cache,
+                );
                 cache.get(&key).map(|c| c.level)
             }
             Err(_) => None,
@@ -466,17 +517,462 @@ fn run_once(verbose_raw: bool) {
         print_mouse_report(
             idx + 1,
             coll,
-            spec,
+            &spec,
             base_name,
             smoothed,
             battery,
             driver,
             verbose_raw,
+            lang,
         );
     }
 
     if cache_dirty {
         let _ = cache.save_file(&cache_path);
+    }
+}
+
+fn parse_bool_arg(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_dry_run_param(token: &str, default_stage: u8) -> Result<WriteParam, String> {
+    let Some((k, v)) = token.split_once('=') else {
+        return Err(format!("expected key=value, got `{token}`"));
+    };
+    let key = k.trim().to_ascii_lowercase();
+    let val = v.trim();
+    match key.as_str() {
+        "stage" | "dpi_stage" => val
+            .parse::<u8>()
+            .map(WriteParam::ActiveDpiStage)
+            .map_err(|_| format!("invalid stage `{val}`")),
+        "dpi" => val
+            .parse::<u32>()
+            .map(|dpi| WriteParam::DpiStageValue {
+                stage: default_stage,
+                dpi,
+            })
+            .map_err(|_| format!("invalid dpi `{val}`")),
+        "polling" | "rate" => val
+            .parse::<u16>()
+            .map(WriteParam::PollingRateHz)
+            .map_err(|_| format!("invalid polling rate `{val}`")),
+        "lod" => {
+            let mm: f32 = val.parse().map_err(|_| format!("invalid lod `{val}`"))?;
+            let tenths = (mm * 10.0).round();
+            if !(1.0..=50.0).contains(&tenths) {
+                return Err(format!("lod out of range `{val}`"));
+            }
+            Ok(WriteParam::LodTenthsMm(tenths as u8))
+        }
+        "sleep" => {
+            let secs = if let Some(mins) = val.strip_suffix('m') {
+                mins.parse::<u16>()
+                    .map(|m| m.saturating_mul(60))
+                    .map_err(|_| format!("invalid sleep `{val}`"))?
+            } else {
+                val.strip_suffix('s')
+                    .unwrap_or(val)
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid sleep `{val}`"))?
+            };
+            Ok(WriteParam::SleepSecs(secs))
+        }
+        "debounce" => val
+            .strip_suffix("ms")
+            .unwrap_or(val)
+            .parse::<u8>()
+            .map(WriteParam::DebounceMs)
+            .map_err(|_| format!("invalid debounce `{val}`")),
+        "ms" | "motionsync" | "motion_sync" => parse_bool_arg(val)
+            .map(WriteParam::MotionSync)
+            .ok_or_else(|| format!("invalid bool `{val}`")),
+        "angle" | "angle_snapping" => parse_bool_arg(val)
+            .map(WriteParam::AngleSnapping)
+            .ok_or_else(|| format!("invalid bool `{val}`")),
+        "ripple" | "ripple_control" => parse_bool_arg(val)
+            .map(WriteParam::RippleControl)
+            .ok_or_else(|| format!("invalid bool `{val}`")),
+        _ => Err(format!(
+            "unknown key `{key}` (supported: stage, dpi, polling, lod, sleep, debounce, ms, angle, ripple)"
+        )),
+    }
+}
+
+fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSpec, DriverInfo) {
+    let (brand, protocol, pid, sensor, name, cid_mid, stages) =
+        match sensor_arg.unwrap_or("3955").to_ascii_lowercase().as_str() {
+            "x1" | "xs1" | "x2h" => (
+                Brand::Pulsar,
+                ProtocolKind::Compx17,
+                if wired { 0x3509 } else { 0x5406 },
+                SensorKind::PulsarX1,
+                "Pulsar X2H CrazyLight Mini (simulated)",
+                Some((87, 23)),
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "3950" => (
+                Brand::Pulsar,
+                ProtocolKind::Compx17,
+                if wired { 0x7506 } else { 0x5501 },
+                SensorKind::Pulsar3950,
+                "Pulsar ZywOo Gen.2 (simulated)",
+                Some((87, 68)),
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "atk" | "atk_ultra" | "f1v2" => (
+                Brand::Atk,
+                ProtocolKind::Compx17,
+                if wired { 0x11E4 } else { 0x11D9 },
+                SensorKind::AtkUltra,
+                "ATK F1 Ultimate 2.0 (simulated)",
+                Some((1, 8)),
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "atk3955" | "f1v2+" => (
+                Brand::Atk,
+                ProtocolKind::Compx17,
+                if wired { 0x129C } else { 0x11D9 },
+                SensorKind::AtkPaw3955Master,
+                "ATK F1 Ultimate 2.0+ (simulated)",
+                Some((1, 59)),
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "scyrox3955" => (
+                Brand::Scyrox,
+                ProtocolKind::Compx17,
+                if wired { 0xF515 } else { 0xF517 },
+                SensorKind::Scyrox3955,
+                "Scyrox V8s CompX (simulated)",
+                Some((0x3E, 5)),
+                vec![400, 800, 1600, 3200, 6400],
+            ),
+            "scyrox64" | "v8s" | "v6s" => (
+                Brand::Scyrox,
+                ProtocolKind::Scyrox64,
+                if wired { 0x000D } else { 0x000E },
+                SensorKind::Native,
+                "Scyrox V8s S-Center 2.0 (simulated)",
+                None,
+                vec![400, 800, 1600, 3200, 6400],
+            ),
+            "nordic54" | "bitmouse" | "zero" => (
+                Brand::Atk,
+                ProtocolKind::Nordic54,
+                if wired { 0x1154 } else { 0x1155 },
+                SensorKind::Native,
+                "ATK Zero BITMOUSE (simulated)",
+                Some((1, 1)),
+                vec![400, 800, 1600, 3200],
+            ),
+            _ => (
+                Brand::Pulsar,
+                ProtocolKind::Compx17,
+                if wired { 0x7602 } else { 0x5504 },
+                SensorKind::Pulsar3955,
+                "Pulsar TenZ 2.0 Mini Misty Blue (simulated)",
+                Some((87, 107)),
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+        };
+    let spec = DeviceSpec {
+        vid: match (brand, protocol) {
+            (Brand::Pulsar, _) => 0x3710,
+            (Brand::Atk, _) => 0x373B,
+            (Brand::Scyrox, ProtocolKind::Scyrox64) => 0x395A,
+            (Brand::Scyrox, _) => 0x3554,
+        },
+        pid,
+        default_name: name,
+        brand,
+        connection: if wired {
+            ConnectionMode::Wired
+        } else {
+            ConnectionMode::Wireless
+        },
+        protocol,
+        default_sensor: sensor,
+    };
+    let max_hz = match (protocol, wired) {
+        (ProtocolKind::Scyrox64 | ProtocolKind::Nordic54, _) => 8000,
+        (ProtocolKind::Compx17, true) => 1000,
+        (ProtocolKind::Compx17, false) => 8000,
+    };
+    let info = DriverInfo {
+        detected_model: Some(name),
+        active_dpi: Some(800),
+        active_dpi_stage: Some(2),
+        dpi_stages: Some(stages),
+        polling_rate_hz: Some(if max_hz >= 2000 { 2000 } else { 1000 }),
+        lod_mm: Some(0.7),
+        sleep_secs: Some(30),
+        debounce_ms: Some(4),
+        motion_sync: Some(false),
+        angle_snapping: Some(false),
+        ripple_control: Some(false),
+        active_profile: Some(1),
+        sensor_kind: Some(sensor),
+        max_polling_rate_hz: Some(max_hz),
+        cid_mid,
+        ..Default::default()
+    };
+    (spec, info)
+}
+
+fn run_set_dry_run(args: &[String], lang: Lang) -> ExitCode {
+    let mut sensor_override: Option<String> = None;
+    let mut force_wired = false;
+    let mut kv_tokens: Vec<&str> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--set-dry-run" => {}
+            "--wired" => force_wired = true,
+            "--sensor" if i + 1 < args.len() => {
+                sensor_override = Some(args[i + 1].clone());
+                i += 1;
+            }
+            tok if tok.contains('=') => kv_tokens.push(tok),
+            other => {
+                eoutln!("--set-dry-run: unexpected arg `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    // Prefer live connected CompX17 mouse (read-only query) unless `--sensor` explicitly requested.
+    let (spec, info, source) = if sensor_override.is_none() && !force_wired {
+        let custom = load_custom_devices_next_to_exe();
+        let mut live: Option<(DeviceSpec, DriverInfo)> = None;
+        for c in enumerate_hid() {
+            let Some(resolved) = resolve_device(c.vid, c.pid, &custom) else {
+                continue;
+            };
+            if !collection_matches(&c, &resolved.spec) {
+                continue;
+            }
+            if let Ok(bat) = read_battery(&c, &resolved.spec)
+                && bat.online
+                && let Ok(di) = read_driver_info(&c, &resolved.spec)
+            {
+                live = Some((resolved.spec, di));
+                break;
+            }
+        }
+        if let Some((s, d)) = live {
+            (s, d, "live HID (read-only)")
+        } else {
+            let (s, d) = synthetic_dry_run_profile(None, false);
+            (s, d, "simulated TenZ 2.0 (no live mouse)")
+        }
+    } else {
+        let (s, d) = synthetic_dry_run_profile(sensor_override.as_deref(), force_wired);
+        (s, d, "simulated profile")
+    };
+
+    let caps = write_capabilities(&spec, &info);
+    let model = info.detected_model.unwrap_or(spec.default_name);
+    let default_stage = info.active_dpi_stage.unwrap_or(2);
+    outln!("=== Dry-Run Write Verification (--set-dry-run, NO packets sent) ===");
+    outln!(
+        "  Target : {model} ({:?} | {:?} | {} | source: {source})",
+        spec.protocol,
+        info.sensor_kind.unwrap_or(spec.default_sensor),
+        spec.connection.label(lang)
+    );
+    outln!(
+        "  Caps   : writable={} | DPI {}..={} (btn step {}, fine {:?}) | polling={:?} | LOD={:?} (0.1mm)",
+        caps.writable,
+        caps.dpi_min,
+        caps.dpi_max,
+        caps.dpi_button_step,
+        caps.dpi_fine_step,
+        caps.polling_rates,
+        caps.lod_tenths_mm
+    );
+
+    if kv_tokens.is_empty() {
+        kv_tokens = vec![
+            "stage=2",
+            "dpi=810",
+            "polling=2000",
+            "lod=0.7",
+            "sleep=30",
+            "debounce=4",
+            "ms=on",
+            "angle=off",
+            "ripple=off",
+        ];
+        outln!("  (No key=value args supplied; showing sample suite for all 7 controls)");
+    }
+
+    let mut had_error = false;
+    for tok in kv_tokens {
+        match parse_dry_run_param(tok, default_stage) {
+            Ok(param) => match plan_write(&spec, &info, param) {
+                Ok(planned) => {
+                    outln!();
+                    outln!(
+                        "  [OK] {tok} -> {} (reconnect_delay={})",
+                        planned.summary,
+                        planned.needs_reconnect_delay
+                    );
+                    for (idx, frame) in planned.frames.iter().enumerate() {
+                        let bytes = frame.as_slice();
+                        let sum = bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                        outln!(
+                            "       Frame #{}: [{}B] {}  (sum=0x{:02X})",
+                            idx + 1,
+                            bytes.len(),
+                            format_hex(bytes),
+                            sum
+                        );
+                    }
+                }
+                Err(err) => {
+                    had_error = true;
+                    eoutln!("  [REJECTED] {tok} -> {err}");
+                }
+            },
+            Err(err) => {
+                had_error = true;
+                eoutln!("  [PARSE ERR] {tok} -> {err}");
+            }
+        }
+    }
+
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
+    let kv_tokens: Vec<&str> = args
+        .iter()
+        .filter(|a| a.as_str() != "--verify-write")
+        .map(String::as_str)
+        .collect();
+    if kv_tokens.is_empty() {
+        eoutln!("--verify-write requires at least one key=value (e.g. --verify-write stage=2)");
+        return ExitCode::FAILURE;
+    }
+
+    let custom = load_custom_devices_next_to_exe();
+    let mut target: Option<(HidCollection, DeviceSpec, DriverInfo)> = None;
+    for c in enumerate_hid() {
+        let Some(resolved) = resolve_device(c.vid, c.pid, &custom) else {
+            continue;
+        };
+        if !collection_matches(&c, &resolved.spec) {
+            continue;
+        }
+        if let Ok(bat) = read_battery(&c, &resolved.spec)
+            && bat.online
+            && let Ok(di) = read_driver_info(&c, &resolved.spec)
+        {
+            target = Some((c, resolved.spec, di));
+            break;
+        }
+    }
+
+    let Some((coll, spec, mut info)) = target else {
+        eoutln!("--verify-write: no online whitelisted mouse detected.");
+        return ExitCode::FAILURE;
+    };
+
+    let model = info.detected_model.unwrap_or(spec.default_name);
+    outln!("=== Live Write Verification (--verify-write) ===");
+    outln!(
+        "  Target : {model} (VID:{:04X} PID:{:04X} | {:?} | {:?} | {})",
+        coll.vid,
+        coll.pid,
+        spec.protocol,
+        info.sensor_kind.unwrap_or(spec.default_sensor),
+        spec.connection.label(lang)
+    );
+
+    let mut had_error = false;
+    for tok in kv_tokens {
+        let default_stage = info.active_dpi_stage.unwrap_or(1);
+        let param = match parse_dry_run_param(tok, default_stage) {
+            Ok(p) => p,
+            Err(err) => {
+                had_error = true;
+                eoutln!("  [PARSE ERR] {tok}: {err}");
+                continue;
+            }
+        };
+        outln!();
+        outln!("  -> Writing `{tok}` ({param:?})...");
+        match write_param_with_trace(&coll, &spec, &info, param) {
+            Ok(report) => {
+                outln!("     Plan     : {}", report.planned.summary);
+                for (idx, step) in report.steps.iter().enumerate() {
+                    outln!(
+                        "     TX #{} ({} attempt(s), ack_matched={}): [{}B] {}",
+                        idx + 1,
+                        step.attempts,
+                        step.ack_matched,
+                        step.tx.as_slice().len(),
+                        format_hex(step.tx.as_slice())
+                    );
+                    if step.rx_frames.is_empty() {
+                        outln!("       RX: (none — timed out)");
+                    } else {
+                        for (ms, rx) in &step.rx_frames {
+                            let bytes = rx.as_slice();
+                            let sum = bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                            outln!(
+                                "       RX +{ms}ms [{}B] {} (sum=0x{sum:02X})",
+                                bytes.len(),
+                                format_hex(bytes)
+                            );
+                        }
+                    }
+                }
+                if let Some(ack_err) = &report.ack_error {
+                    outln!("     ACK note : {ack_err}");
+                }
+                outln!("     Readback : matched={}", report.readback_matched);
+                if let Some(fresh) = report.readback_info {
+                    outln!(
+                        "       DPI={:?} (stage {:?}) | Polling={:?} Hz | LOD={:?} mm | Sleep={:?}s | Debounce={:?}ms | MS={:?} Angle={:?} Ripple={:?}",
+                        fresh.active_dpi,
+                        fresh.active_dpi_stage,
+                        fresh.polling_rate_hz,
+                        fresh.lod_mm,
+                        fresh.sleep_secs,
+                        fresh.debounce_ms,
+                        fresh.motion_sync,
+                        fresh.angle_snapping,
+                        fresh.ripple_control
+                    );
+                    info = fresh;
+                }
+                if !report.readback_matched {
+                    had_error = true;
+                }
+            }
+            Err(err) => {
+                had_error = true;
+                eoutln!("     [FAILED] {err}");
+            }
+        }
+    }
+
+    if had_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -492,9 +988,10 @@ fn main() -> ExitCode {
     }
 
     console::attach_parent_console_if_needed();
+    let lang = AppSettings::load_file(&default_settings_path()).language;
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_usage();
+        print_usage(lang);
         return ExitCode::SUCCESS;
     }
 
@@ -509,18 +1006,30 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "--probe") {
         let show_all = args.iter().any(|a| a == "--all");
-        run_probe(show_all);
+        run_probe(show_all, lang);
         return ExitCode::SUCCESS;
     }
 
     if args.iter().any(|a| a == "--once") {
         let verbose_raw = args.iter().any(|a| a == "--raw");
-        run_once(verbose_raw);
+        run_once(verbose_raw, lang);
         return ExitCode::SUCCESS;
     }
 
-    eoutln!("未知参数: {}", args.join(" "));
+    if args.iter().any(|a| a == "--set-dry-run") {
+        return run_set_dry_run(&args, lang);
+    }
+
+    if args.iter().any(|a| a == "--verify-write") {
+        return run_verify_write(&args, lang);
+    }
+
+    eoutln!(
+        "{}: {}",
+        i18n::strings(lang).cli_unknown_args,
+        args.join(" ")
+    );
     outln!();
-    print_usage();
+    print_usage(lang);
     ExitCode::FAILURE
 }

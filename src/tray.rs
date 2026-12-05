@@ -39,25 +39,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
     WS_OVERLAPPED,
 };
-use windows::core::{BOOL, GUID, w};
+use windows::core::{BOOL, GUID, PCWSTR, w};
 
 use crate::battery_state::{
-    BatteryCache, default_cache_path, make_device_key, now_unix_secs, resolve_target_percent,
-    smooth_battery_level,
+    BatteryCache, SiblingEndpoint, default_cache_path, make_device_key, now_unix_secs,
+    resolve_canonical_key, resolve_target_percent, smooth_battery_level,
 };
 use crate::console;
 use crate::flyout::{
-    FlyoutCard, WM_FLYOUT_CLOSED, WM_FLYOUT_REFRESH, close_flyout, format_local_hhmm, open_flyout,
-    should_suppress_reopen, update_flyout,
+    FlyoutCard, WM_FLYOUT_CLOSED, WM_FLYOUT_REFRESH, WM_FLYOUT_TOGGLE_LANG, WM_FLYOUT_WRITE,
+    WriteErrKind, apply_card_write_result, close_flyout, format_local_hhmm, open_flyout,
+    should_suppress_reopen, take_pending_write, update_flyout, update_flyout_language,
 };
 use crate::hid::enumerate_hid;
+use crate::i18n::{self, Lang};
 use crate::icon::{
     IconRenderResult, IconVisualState, enable_per_monitor_dpi_v2, is_taskbar_light_theme,
     query_tray_icon_size, render_tray_icon_checked,
 };
-use crate::protocol::{collection_matches, read_battery, read_driver_info};
+use crate::protocol::{
+    DriverInfo, ProtocolError, WriteCaps, WriteParam, collection_matches, read_battery,
+    read_driver_info, write_capabilities, write_param_and_readback,
+};
 use crate::registry::{
-    ConnectionMode, CustomDevice, load_custom_devices_next_to_exe, resolve_device,
+    Brand, ConnectionMode, CustomDevice, ProtocolKind, load_custom_devices_next_to_exe,
+    resolve_device,
 };
 use crate::settings::{
     AppSettings, DisplayMode, default_settings_path, is_autostart_enabled,
@@ -76,6 +82,7 @@ pub const DEVICE_DEBOUNCE_MS: u32 = 800;
 const LAYOUT_CHECK_MS: u32 = 2000;
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_FLYOUT_WRITE_DONE: u32 = WM_APP + 11;
 const TIMER_POLL_ID: usize = 1;
 const TIMER_DEBOUNCE_ID: usize = 2;
 const TIMER_LAYOUT_ID: usize = 3;
@@ -87,6 +94,8 @@ const IDM_POLL_5: usize = 1005;
 const IDM_POLL_10: usize = 1006;
 const IDM_POLL_15: usize = 1007;
 const IDM_AUTOSTART: usize = 1008;
+const IDM_LANG_ZH: usize = 1009;
+const IDM_LANG_EN: usize = 1010;
 const FALLBACK_ICON_UID: u32 = 1;
 
 /// Standard Windows `GUID_DEVINTERFACE_HID` (`{4D1E55B2-F16F-11CF-88CB-001111000030}`).
@@ -111,6 +120,8 @@ pub struct TrackedDevice {
     pub online: bool,
     pub sleeping: bool,
     pub connection: ConnectionMode,
+    pub brand: Brand,
+    pub protocol: ProtocolKind,
 }
 
 /// Computes elapsed idle milliseconds from 32-bit `GetTickCount()` and `LASTINPUTINFO.dwTime`
@@ -208,19 +219,20 @@ pub fn merge_tracked_device(list: &mut Vec<TrackedDevice>, incoming: TrackedDevi
 
 /// Formats the native Windows tray Tooltip (`<= 127` UTF-16 code units), listing all connected
 /// wireless mice, e.g. `TenZ 2.0: 75% | V8s: 61%`.
-pub fn format_tooltip(devices: &[TrackedDevice]) -> String {
+pub fn format_tooltip(devices: &[TrackedDevice], lang: Lang) -> String {
+    let tr = i18n::strings(lang);
     if devices.is_empty() {
-        return "BatteryHub: 未检测到无线鼠标".to_string();
+        return tr.tooltip_no_device.to_string();
     }
 
     let mut parts = Vec::with_capacity(devices.len());
     for d in devices {
         let short = shorten_tooltip_name(&d.name, d.is_custom_name);
         let item = match (d.percent, d.online, d.charging) {
-            (Some(p), true, true) => format!("{short}: {p}% (充电)"),
+            (Some(p), true, true) => format!("{short}: {p}% ({})", tr.tooltip_charging),
             (Some(p), true, false) => format!("{short}: {p}%"),
-            (Some(p), false, _) => format!("{short}: {p}% (休眠)"),
-            (None, false, _) => format!("{short}: 休眠"),
+            (Some(p), false, _) => format!("{short}: {p}% ({})", tr.tooltip_sleep),
+            (None, false, _) => format!("{short}: {}", tr.tooltip_sleep),
             (None, true, _) => format!("{short}: --"),
         };
         parts.push(item);
@@ -274,6 +286,72 @@ impl Drop for OwnedHandle {
     }
 }
 
+struct AsyncWriteResult {
+    flyout_gen: u64,
+    flyout_hwnd_raw: isize,
+    device_key: String,
+    result: Result<(DriverInfo, WriteCaps), WriteErrKind>,
+}
+
+fn classify_write_error(err: &ProtocolError) -> WriteErrKind {
+    match err {
+        ProtocolError::WriteFailed {
+            stage: "online", ..
+        } => WriteErrKind::Offline,
+        ProtocolError::WriteFailed { stage, .. } => WriteErrKind::Failed(stage),
+        ProtocolError::InvalidReply(msg) if msg.contains("offline") => WriteErrKind::Offline,
+        ProtocolError::Hid(_) => WriteErrKind::Failed("hid"),
+        ProtocolError::InvalidParam(_) => WriteErrKind::Failed("param"),
+        ProtocolError::Unsupported(_) => WriteErrKind::Failed("unsupported"),
+        ProtocolError::InvalidReply(_) => WriteErrKind::Failed("reply"),
+    }
+}
+
+/// Runs completely off the UI thread inside a one-shot ephemeral worker thread, returning
+/// fresh hardware readback (`DriverInfo`, `WriteCaps`) without disturbing battery cache state.
+fn execute_write_worker(
+    device_key: &str,
+    dev_conn: ConnectionMode,
+    param: WriteParam,
+    driver_hint: Option<DriverInfo>,
+    vid_pids: &[(u16, u16)],
+    custom_devices: &[CustomDevice],
+) -> Result<(DriverInfo, WriteCaps), WriteErrKind> {
+    let colls = enumerate_hid();
+    let mut matched: Option<(&crate::hid::HidCollection, crate::registry::DeviceSpec)> = None;
+    for coll in &colls {
+        let Some(resolved) = resolve_device(coll.vid, coll.pid, custom_devices) else {
+            continue;
+        };
+        if !collection_matches(coll, &resolved.spec) {
+            continue;
+        }
+        let key_match = vid_pids.contains(&(coll.vid, coll.pid))
+            || make_device_key(None, coll.vid, coll.pid) == device_key;
+        if key_match && resolved.spec.connection == dev_conn {
+            matched = Some((coll, resolved.spec));
+            break;
+        }
+    }
+
+    let Some((coll, spec)) = matched else {
+        return Err(WriteErrKind::Offline);
+    };
+
+    let current_info = match driver_hint {
+        Some(info) => info,
+        None => read_driver_info(coll, &spec).map_err(|e| classify_write_error(&e))?,
+    };
+
+    match write_param_and_readback(coll, &spec, &current_info, param) {
+        Ok(fresh_info) => {
+            let fresh_caps = write_capabilities(&spec, &fresh_info);
+            Ok((fresh_info, fresh_caps))
+        }
+        Err(err) => Err(classify_write_error(&err)),
+    }
+}
+
 struct TrayApp {
     hwnd: HWND,
     taskbar_created_msg: u32,
@@ -289,6 +367,7 @@ struct TrayApp {
     last_key_by_vid_pid: Vec<((u16, u16), String)>,
     widget: Option<TaskbarWidget>,
     flyout_hwnd: Option<HWND>,
+    flyout_gen: u64,
     last_flyout_closed_ms: u64,
     last_poll_hhmm: String,
     icon_added: bool,
@@ -336,6 +415,7 @@ impl TrayApp {
             last_key_by_vid_pid: Vec::new(),
             widget: None,
             flyout_hwnd: None,
+            flyout_gen: 0,
             last_flyout_closed_ms: 0,
             last_poll_hhmm: format_local_hhmm(),
             icon_added: false,
@@ -388,7 +468,7 @@ impl TrayApp {
     /// - `TrayIconOnly`: destroys any taskbar widget and updates the Stage 2 tray digit icon.
     fn sync_presentation(&mut self, force_readd: bool) -> Option<TraySyncReport> {
         let visual = primary_visual_state(&self.devices);
-        let tooltip = format_tooltip(&self.devices);
+        let tooltip = format_tooltip(&self.devices, self.settings.language);
 
         match self.settings.display_mode {
             DisplayMode::TaskbarWidget => {
@@ -420,7 +500,7 @@ impl TrayApp {
             return;
         }
         let visual = primary_visual_state(&self.devices);
-        let tooltip = format_tooltip(&self.devices);
+        let tooltip = format_tooltip(&self.devices, self.settings.language);
         self.init_widget();
         let ok = self
             .widget
@@ -461,6 +541,18 @@ impl TrayApp {
                     None,
                 );
             }
+        }
+    }
+
+    fn set_language(&mut self, lang: Lang) {
+        if self.settings.language == lang {
+            return;
+        }
+        self.settings.language = lang;
+        let _ = self.settings.save_file(&self.settings_path);
+        let _ = self.sync_presentation(false);
+        if let Some(fh) = self.flyout_hwnd {
+            update_flyout_language(fh, lang);
         }
     }
 
@@ -515,6 +607,7 @@ impl TrayApp {
 
         for dev in &mut self.devices {
             let mut driver_info = None;
+            let mut caps = WriteCaps::default();
             if dev.online {
                 // Find the matching HID collection for this online logical device.
                 for coll in &colls {
@@ -546,10 +639,12 @@ impl TrayApp {
                                     cached.level_ts,
                                     cached.seen_ts,
                                     Some(model),
+                                    cached.charging,
                                 );
                                 cache_dirty = true;
                             }
                         }
+                        caps = write_capabilities(&resolved.spec, &info);
                         driver_info = Some(info);
                         break;
                     }
@@ -557,13 +652,16 @@ impl TrayApp {
             }
 
             cards.push(FlyoutCard {
+                device_key: dev.key.clone(),
                 name: dev.name.clone(),
                 percent: dev.percent,
                 voltage_mv: dev.voltage_mv,
                 charging: dev.charging,
                 online: dev.online,
                 connection: dev.connection,
+                protocol: dev.protocol,
                 driver: driver_info,
+                caps,
             });
         }
 
@@ -586,14 +684,109 @@ impl TrayApp {
         }
         let cards = self.collect_flyout_cards();
         let anchor = self.flyout_anchor_rect();
-        self.flyout_hwnd = open_flyout(self.hwnd, anchor, cards, self.last_poll_hhmm.clone());
+        self.flyout_gen = self.flyout_gen.wrapping_add(1);
+        self.flyout_hwnd = open_flyout(
+            self.hwnd,
+            anchor,
+            cards,
+            self.last_poll_hhmm.clone(),
+            self.settings.language,
+        );
     }
 
     fn refresh_open_flyout(&mut self) {
         let _ = self.poll_batteries(false, true);
         if let Some(fh) = self.flyout_hwnd {
             let cards = self.collect_flyout_cards();
-            update_flyout(fh, cards, self.last_poll_hhmm.clone());
+            update_flyout(
+                fh,
+                cards,
+                self.last_poll_hhmm.clone(),
+                self.settings.language,
+            );
+        }
+    }
+
+    /// Offloads a verified hardware parameter write + live readback to a one-shot ephemeral worker
+    /// thread (`std::thread::Builder::spawn`), keeping the Win32 UI thread 100% responsive and
+    /// leaving zero background threads or heap residency once the write completes.
+    fn handle_flyout_write(&mut self) {
+        let Some(fh) = self.flyout_hwnd else {
+            return;
+        };
+        let Some(req) = take_pending_write(fh) else {
+            return;
+        };
+        let Some(dev_conn) = self
+            .devices
+            .iter()
+            .find(|d| d.key == req.device_key && d.online)
+            .map(|d| d.connection)
+        else {
+            apply_card_write_result(fh, &req.device_key, Err(WriteErrKind::Offline));
+            return;
+        };
+
+        let owner_raw = self.hwnd.0 as isize;
+        let flyout_raw = fh.0 as isize;
+        let flyout_gen = self.flyout_gen;
+        let vid_pids: Vec<(u16, u16)> = self
+            .last_key_by_vid_pid
+            .iter()
+            .filter_map(|(vp, k)| {
+                if k == &req.device_key {
+                    Some(*vp)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let custom_devices = self.custom_devices.clone();
+        let device_key = req.device_key;
+        let device_key_fallback = device_key.clone();
+        let param = req.param;
+        let driver_hint = req.driver_hint;
+
+        let spawned = std::thread::Builder::new()
+            .name("bh-write".into())
+            .spawn(move || {
+                let result = execute_write_worker(
+                    &device_key,
+                    dev_conn,
+                    param,
+                    driver_hint,
+                    &vid_pids,
+                    &custom_devices,
+                );
+                let payload = Box::into_raw(Box::new(AsyncWriteResult {
+                    flyout_gen,
+                    flyout_hwnd_raw: flyout_raw,
+                    device_key,
+                    result,
+                }));
+                let post_ok = unsafe {
+                    PostMessageW(
+                        Some(HWND(owner_raw as *mut c_void)),
+                        WM_FLYOUT_WRITE_DONE,
+                        WPARAM(0),
+                        LPARAM(payload as isize),
+                    )
+                    .is_ok()
+                };
+                if !post_ok {
+                    // Tray window already destroyed: immediately free payload (zero leak).
+                    unsafe {
+                        drop(Box::from_raw(payload));
+                    }
+                }
+            });
+
+        if spawned.is_err() {
+            apply_card_write_result(
+                fh,
+                &device_key_fallback,
+                Err(WriteErrKind::Failed("thread")),
+            );
         }
     }
 
@@ -740,7 +933,7 @@ impl TrayApp {
         let visual = primary_visual_state(&self.devices);
         let size = query_tray_icon_size();
         let light = is_taskbar_light_theme();
-        let tooltip = format_tooltip(&self.devices);
+        let tooltip = format_tooltip(&self.devices, self.settings.language);
 
         let visual_key = (visual, size, light);
         let need_new_icon = self.current_icon.is_none() || self.last_visual != Some(visual_key);
@@ -842,9 +1035,10 @@ impl TrayApp {
         let colls = enumerate_hid();
         let now = now_unix_secs();
         let mut seen_instances: Vec<String> = Vec::new();
-        let mut next_devices: Vec<TrackedDevice> = Vec::new();
-        let mut cache_dirty = false;
+        let mut raw_reads = Vec::new();
 
+        // Phase 1: poll all matched collections first (short-lived HID handles) so wired & wireless
+        // endpoints of the same physical mouse can be cross-linked before key resolution & smoothing.
         for coll in &colls {
             let Some((spec, resolved_name, is_custom)) =
                 resolve_device(coll.vid, coll.pid, &self.custom_devices)
@@ -867,10 +1061,81 @@ impl TrayApp {
             seen_instances.push(instance_key);
 
             // Strictly call ONLY lightweight `read_battery()` (opens & immediately closes HID handle).
-            match read_battery(coll, &spec) {
+            let read_res = read_battery(coll, &spec);
+            raw_reads.push((coll.vid, coll.pid, spec, resolved_name, is_custom, read_res));
+        }
+
+        // Collect all known wireless sibling keys (from this poll's wireless endpoints + previous
+        // tracked memory) so wired endpoints without an RF address inherit their sibling's key.
+        let mut sibling_keys: Vec<(String, Brand, ProtocolKind, ConnectionMode, bool)> = Vec::new();
+        for &(vid, pid, spec, _, _, ref read_res) in &raw_reads {
+            if spec.connection != ConnectionMode::Wireless {
+                continue;
+            }
+            let (addr, online) = match read_res {
+                Ok(bat) => (bat.device_addr, bat.online),
+                Err(_) => (None, false),
+            };
+            let k = if let Some([a0, a1, a2]) = addr
+                && (a0 != 0 || a1 != 0 || a2 != 0)
+            {
+                format!("addr_{a0:02x}{a1:02x}{a2:02x}")
+            } else if let Some(rem) = self.lookup_remembered_key(vid, pid) {
+                rem.to_string()
+            } else {
+                make_device_key(None, vid, pid)
+            };
+            sibling_keys.push((k, spec.brand, spec.protocol, spec.connection, online));
+        }
+        for prev_dev in &self.devices {
+            if prev_dev.connection == ConnectionMode::Wireless
+                && !sibling_keys.iter().any(|(k, ..)| k == &prev_dev.key)
+            {
+                sibling_keys.push((
+                    prev_dev.key.clone(),
+                    prev_dev.brand,
+                    prev_dev.protocol,
+                    prev_dev.connection,
+                    false,
+                ));
+            }
+        }
+        let sibling_refs: Vec<SiblingEndpoint<'_>> = sibling_keys
+            .iter()
+            .map(|(k, brand, protocol, connection, online)| SiblingEndpoint {
+                key: k.as_str(),
+                brand: *brand,
+                protocol: *protocol,
+                connection: *connection,
+                online: *online,
+            })
+            .collect();
+
+        // Process non-charging readings before charging readings within the same poll pass so
+        // simultaneous wireless + wired hot-plug snapshots always preserve the charging state last.
+        raw_reads.sort_by_key(|r| matches!(r.5, Ok(ref b) if b.charging == Some(true)));
+
+        // Phase 2: resolve canonical keys (wired & wireless unified), smooth via `battery_state`,
+        // persist cache, and merge endpoints of the same physical mouse.
+        let mut next_devices: Vec<TrackedDevice> = Vec::new();
+        let mut cache_dirty = false;
+
+        for (vid, pid, spec, resolved_name, is_custom, read_res) in raw_reads {
+            let remembered = self.lookup_remembered_key(vid, pid).map(str::to_string);
+            match read_res {
                 Ok(bat) if bat.online => {
-                    let key = make_device_key(bat.device_addr, coll.vid, coll.pid);
-                    self.remember_vid_pid_key(coll.vid, coll.pid, &key);
+                    let key = resolve_canonical_key(
+                        bat.device_addr,
+                        vid,
+                        pid,
+                        spec.brand,
+                        spec.protocol,
+                        spec.connection,
+                        remembered.as_deref(),
+                        &sibling_refs,
+                        &self.cache,
+                    );
+                    self.remember_vid_pid_key(vid, pid, &key);
 
                     let charging = bat.charging.unwrap_or(false);
                     let target = resolve_target_percent(
@@ -906,7 +1171,8 @@ impl TrayApp {
                         } else {
                             bat.detected_model
                         };
-                        self.cache.upsert(&key, lvl, lvl_ts, now, persist_name);
+                        self.cache
+                            .upsert(&key, lvl, lvl_ts, now, persist_name, charging);
                         cache_dirty = true;
                         lvl
                     });
@@ -923,20 +1189,27 @@ impl TrayApp {
                             online: true,
                             sleeping: false,
                             connection: spec.connection,
+                            brand: spec.brand,
+                            protocol: spec.protocol,
                         },
                     );
                 }
                 Ok(bat) => {
                     // Mouse asleep or unlinked behind active receiver -> preserve last cached level!
-                    let key = if bat.device_addr.is_some() {
-                        let k = make_device_key(bat.device_addr, coll.vid, coll.pid);
-                        self.remember_vid_pid_key(coll.vid, coll.pid, &k);
-                        k
-                    } else {
-                        self.lookup_remembered_key(coll.vid, coll.pid)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| make_device_key(None, coll.vid, coll.pid))
-                    };
+                    let key = resolve_canonical_key(
+                        bat.device_addr,
+                        vid,
+                        pid,
+                        spec.brand,
+                        spec.protocol,
+                        spec.connection,
+                        remembered.as_deref(),
+                        &sibling_refs,
+                        &self.cache,
+                    );
+                    if bat.device_addr.is_some() {
+                        self.remember_vid_pid_key(vid, pid, &key);
+                    }
                     let cached = self.cache.get(&key);
                     let prev_mem = self.devices.iter().find(|d| d.key == key);
                     let pct = prev_mem
@@ -966,15 +1239,24 @@ impl TrayApp {
                             online: false,
                             sleeping: true,
                             connection: spec.connection,
+                            brand: spec.brand,
+                            protocol: spec.protocol,
                         },
                     );
                 }
                 Err(_) => {
                     // Transient timeout / sleeping mouse -> keep last known cached level, never zero out.
-                    let key = self
-                        .lookup_remembered_key(coll.vid, coll.pid)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| make_device_key(None, coll.vid, coll.pid));
+                    let key = resolve_canonical_key(
+                        None,
+                        vid,
+                        pid,
+                        spec.brand,
+                        spec.protocol,
+                        spec.connection,
+                        remembered.as_deref(),
+                        &sibling_refs,
+                        &self.cache,
+                    );
                     let cached = self.cache.get(&key);
                     let prev_mem = self.devices.iter().find(|d| d.key == key);
                     let pct = prev_mem
@@ -1002,6 +1284,8 @@ impl TrayApp {
                             online: false,
                             sleeping: true,
                             connection: spec.connection,
+                            brand: spec.brand,
+                            protocol: spec.protocol,
                         },
                     );
                 }
@@ -1021,6 +1305,8 @@ impl TrayApp {
             close_flyout(fh);
             self.last_flyout_closed_ms = unsafe { GetTickCount64() };
         }
+        let lang = self.settings.language;
+        let tr = i18n::strings(lang);
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return;
@@ -1029,23 +1315,32 @@ impl TrayApp {
             let poll_mins = normalize_poll_interval_mins(self.settings.poll_interval_mins);
             let autostart_on = is_autostart_enabled();
 
-            let _ = AppendMenuW(hmenu, MF_STRING, IDM_REFRESH, w!("立即刷新"));
+            let append_item = |menu, flags, id: usize, text: &str| {
+                let wide = i18n::to_wide_null(text);
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
+            };
+
+            append_item(hmenu, MF_STRING, IDM_REFRESH, tr.menu_refresh);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | if is_widget { MF_CHECKED } else { MF_UNCHECKED },
-                IDM_MODE_WIDGET,
-                w!("显示模式：任务栏挂件"),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | if !is_widget { MF_CHECKED } else { MF_UNCHECKED },
-                IDM_MODE_TRAY,
-                w!("显示模式：仅托盘图标"),
-            );
+
+            if let Ok(mode_sub) = CreatePopupMenu() {
+                append_item(
+                    mode_sub,
+                    MF_STRING | if is_widget { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_MODE_WIDGET,
+                    tr.menu_mode_widget,
+                );
+                append_item(
+                    mode_sub,
+                    MF_STRING | if !is_widget { MF_CHECKED } else { MF_UNCHECKED },
+                    IDM_MODE_TRAY,
+                    tr.menu_mode_tray,
+                );
+                append_item(hmenu, MF_POPUP, mode_sub.0 as usize, tr.menu_display_mode);
+            }
 
             if let Ok(poll_sub) = CreatePopupMenu() {
-                let _ = AppendMenuW(
+                append_item(
                     poll_sub,
                     MF_STRING
                         | if poll_mins == 5 {
@@ -1054,9 +1349,9 @@ impl TrayApp {
                             MF_UNCHECKED
                         },
                     IDM_POLL_5,
-                    w!("5 分钟"),
+                    tr.menu_poll_5,
                 );
-                let _ = AppendMenuW(
+                append_item(
                     poll_sub,
                     MF_STRING
                         | if poll_mins == 10 {
@@ -1065,9 +1360,9 @@ impl TrayApp {
                             MF_UNCHECKED
                         },
                     IDM_POLL_10,
-                    w!("10 分钟"),
+                    tr.menu_poll_10,
                 );
-                let _ = AppendMenuW(
+                append_item(
                     poll_sub,
                     MF_STRING
                         | if poll_mins == 15 {
@@ -1076,12 +1371,38 @@ impl TrayApp {
                             MF_UNCHECKED
                         },
                     IDM_POLL_15,
-                    w!("15 分钟"),
+                    tr.menu_poll_15,
                 );
-                let _ = AppendMenuW(hmenu, MF_POPUP, poll_sub.0 as usize, w!("轮询间隔"));
+                append_item(hmenu, MF_POPUP, poll_sub.0 as usize, tr.menu_poll_interval);
             }
 
-            let _ = AppendMenuW(
+            if let Ok(lang_sub) = CreatePopupMenu() {
+                append_item(
+                    lang_sub,
+                    MF_STRING
+                        | if lang == Lang::Zh {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    IDM_LANG_ZH,
+                    tr.menu_lang_zh,
+                );
+                append_item(
+                    lang_sub,
+                    MF_STRING
+                        | if lang == Lang::En {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    IDM_LANG_EN,
+                    tr.menu_lang_en,
+                );
+                append_item(hmenu, MF_POPUP, lang_sub.0 as usize, tr.menu_language);
+            }
+
+            append_item(
                 hmenu,
                 MF_STRING
                     | if autostart_on {
@@ -1090,10 +1411,10 @@ impl TrayApp {
                         MF_UNCHECKED
                     },
                 IDM_AUTOSTART,
-                w!("开机自启"),
+                tr.menu_autostart,
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(hmenu, MF_STRING, IDM_EXIT, w!("退出"));
+            append_item(hmenu, MF_STRING, IDM_EXIT, tr.menu_exit);
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -1181,6 +1502,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.refresh_open_flyout();
             LRESULT(0)
         }
+        WM_FLYOUT_TOGGLE_LANG => {
+            app.set_language(app.settings.language.toggle());
+            LRESULT(0)
+        }
+        WM_FLYOUT_WRITE => {
+            app.handle_flyout_write();
+            LRESULT(0)
+        }
+        WM_FLYOUT_WRITE_DONE => {
+            let raw = lparam.0 as *mut AsyncWriteResult;
+            if !raw.is_null() {
+                let res = unsafe { Box::from_raw(raw) };
+                if app.flyout_gen == res.flyout_gen
+                    && let Some(fh) = app.flyout_hwnd
+                    && fh.0 as isize == res.flyout_hwnd_raw
+                {
+                    apply_card_write_result(fh, &res.device_key, res.result);
+                }
+            }
+            LRESULT(0)
+        }
         WM_FLYOUT_CLOSED => {
             app.flyout_hwnd = None;
             app.last_flyout_closed_ms = unsafe { GetTickCount64() };
@@ -1193,7 +1535,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 && w.set_hovered(hovered)
             {
                 let visual = primary_visual_state(&app.devices);
-                let tip = format_tooltip(&app.devices);
+                let tip = format_tooltip(&app.devices, app.settings.language);
                 let _ = w.sync(visual, &tip, false);
             }
             LRESULT(0)
@@ -1221,6 +1563,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 IDM_POLL_5 => app.set_poll_interval_mins(5),
                 IDM_POLL_10 => app.set_poll_interval_mins(10),
                 IDM_POLL_15 => app.set_poll_interval_mins(15),
+                IDM_LANG_ZH => app.set_language(Lang::Zh),
+                IDM_LANG_EN => app.set_language(Lang::En),
                 IDM_AUTOSTART => {
                     let _ = set_autostart_enabled(!is_autostart_enabled());
                 }
@@ -1303,8 +1647,9 @@ unsafe extern "system" fn diag_ctrl_handler(_ctrl_type: u32) -> BOOL {
     BOOL(0)
 }
 
-fn print_widget_diag(label: &str, d: &WidgetDiag) {
-    console::print_line(&format!("--- [{label}] (任务栏挂件模式) ---"));
+fn print_widget_diag(label: &str, d: &WidgetDiag, lang: Lang) {
+    let tr = i18n::strings(lang);
+    console::print_line(&format!("--- [{label}] ({}) ---", tr.diag_widget_mode_tag));
     console::print_line(&format!(
         "  Shell_TrayWnd / TrayNotifyWnd : 0x{:X} / 0x{:X}",
         d.shell_tray_hwnd, d.tray_notify_hwnd
@@ -1318,28 +1663,38 @@ fn print_widget_diag(label: &str, d: &WidgetDiag) {
         d.layered_ok, d.layered_err, d.dpi
     ));
     console::print_line(&format!(
-        "  尺寸 / 任务栏内坐标 / 可见性   : {}x{} px | ({}, {}) | visible={}",
-        d.width, d.height, d.left, d.top, d.visible
+        "{} {}x{} px | ({}, {}) | visible={}",
+        tr.diag_widget_geom_label, d.width, d.height, d.left, d.top, d.visible
     ));
 }
 
-fn print_sync_report(label: &str, r: &TraySyncReport) {
+fn print_sync_report(label: &str, r: &TraySyncReport, lang: Lang) {
+    let tr = i18n::strings(lang);
     console::print_line(&format!("--- [{label}] ({}) ---", r.action));
     console::print_line(&format!(
-        "  NOTIFYICONDATAW.cbSize : {} bytes | dwState=0 (非隐藏)",
-        r.cb_size
+        "  NOTIFYICONDATAW.cbSize : {} bytes | dwState=0 ({})",
+        r.cb_size, tr.diag_nid_non_hidden
     ));
     if let Some(d) = r.icon_diag {
         console::print_line(&format!(
-            "  图标渲染尺寸/主题      : {}x{} px | 浅色任务栏={}",
-            d.size, d.size, d.light_taskbar
+            "{} {}x{} px | {}={}",
+            tr.diag_icon_render_label, d.size, d.size, tr.diag_light_taskbar_word, d.light_taskbar
         ));
         console::print_line(&format!(
-            "  HICON 句柄与像素检查   : 0x{:X} | 非透明像素={}/{} | 回退系统图标={}",
-            r.hicon_raw, d.nonzero_alpha_pixels, d.total_pixels, d.used_fallback_app_icon
+            "{} 0x{:X} | {}={}/{} | {}={}",
+            tr.diag_hicon_check_label,
+            r.hicon_raw,
+            tr.diag_nonzero_alpha_word,
+            d.nonzero_alpha_pixels,
+            d.total_pixels,
+            tr.diag_fallback_icon_word,
+            d.used_fallback_app_icon
         ));
     } else {
-        console::print_line(&format!("  HICON 复用句柄         : 0x{:X}", r.hicon_raw));
+        console::print_line(&format!(
+            "{} 0x{:X}",
+            tr.diag_hicon_reuse_label, r.hicon_raw
+        ));
     }
     if r.guid_attempted {
         console::print_line(&format!(
@@ -1349,15 +1704,15 @@ fn print_sync_report(label: &str, r: &TraySyncReport) {
     }
     if r.uid_attempted {
         console::print_line(&format!(
-            "  NIM_ADD (hWnd+uID回退) : ok={} | GetLastError=0x{:08X} ({})",
-            r.uid_ok, r.uid_err, r.uid_err
+            "{} ok={} | GetLastError=0x{:08X} ({})",
+            tr.diag_uid_fallback_label, r.uid_ok, r.uid_err, r.uid_err
         ));
     }
     console::print_line(&format!(
-        "  最终结果 / 实际模式    : ok={} | 模式={}",
-        r.final_ok, r.active_mode
+        "{} ok={} | {}={}",
+        tr.diag_final_result_label, r.final_ok, tr.diag_mode_word, r.active_mode
     ));
-    console::print_line(&format!("  当前 Tooltip           : {}", r.tooltip));
+    console::print_line(&format!("{} {}", tr.diag_current_tooltip_label, r.tooltip));
 }
 
 /// Launches the single-threaded Win32 system tray event loop (returns process exit code).
@@ -1374,10 +1729,13 @@ pub fn run_tray_diag() -> i32 {
 fn run_tray_inner(diag: bool) -> i32 {
     enable_per_monitor_dpi_v2();
 
+    let diag_lang = AppSettings::load_file(&default_settings_path()).language;
+    let diag_tr = i18n::strings(diag_lang);
+
     if diag {
-        console::print_line("=== BatteryHub 托盘诊断模式 (--tray-diag) ===");
+        console::print_line(diag_tr.diag_banner);
         if let Ok(exe) = std::env::current_exe() {
-            console::print_line(&format!("  当前程序路径           : {}", exe.display()));
+            console::print_line(&format!("{} {}", diag_tr.diag_exe_path, exe.display()));
         }
     }
 
@@ -1388,9 +1746,7 @@ fn run_tray_inner(diag: bool) -> i32 {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(h);
                     if diag {
-                        console::print_line(
-                            "  [提示] 检测到后台已有另一个 battery_hub.exe 正在运行，诊断将继续注册测试图标（建议先退出旧实例以免 GUID 冲突）。",
-                        );
+                        console::print_line(diag_tr.diag_duplicate_warn);
                         None
                     } else {
                         return 0;
@@ -1446,7 +1802,8 @@ fn run_tray_inner(diag: bool) -> i32 {
         if diag {
             let err = unsafe { GetLastError().0 };
             console::eprint_line(&format!(
-                "  [错误] CreateWindowExW 失败: err=0x{err:08X} ({err})"
+                "{}: err=0x{err:08X} ({err})",
+                diag_tr.diag_create_win_err
             ));
         }
         return 1;
@@ -1454,8 +1811,8 @@ fn run_tray_inner(diag: bool) -> i32 {
     app.hwnd = hwnd;
     if diag {
         console::print_line(&format!(
-            "  隐藏消息窗口 HWND      : 0x{:X}",
-            hwnd.0 as usize
+            "{} 0x{:X}",
+            diag_tr.diag_hidden_hwnd, hwnd.0 as usize
         ));
         DIAG_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         unsafe {
@@ -1486,24 +1843,21 @@ fn run_tray_inner(diag: bool) -> i32 {
     let initial_add = app.sync_presentation(true);
     if diag {
         console::print_line(&format!(
-            "  当前显示模式 (settings.txt) : {:?}",
-            app.settings.display_mode
+            "{} {:?}",
+            diag_tr.diag_display_mode, app.settings.display_mode
         ));
         if let Some(wd) = app.widget_diag() {
-            print_widget_diag("首次挂件挂载", &wd);
+            print_widget_diag(diag_tr.diag_initial_widget, &wd, diag_lang);
         }
         if let Some(r) = &initial_add {
-            print_sync_report("托盘图标模式/回退 NIM_ADD", r);
+            print_sync_report(diag_tr.diag_tray_fallback, r, diag_lang);
         }
     }
 
     // Perform initial lightweight battery poll and arm timers (10-min poll + 2s lightweight layout check).
     let poll_report = app.poll_batteries(false, false);
     if diag {
-        console::print_line(&format!(
-            "  首次轻量电量扫描       : 发现 {} 台白名单/自定义无线鼠标",
-            app.devices.len()
-        ));
+        console::print_line(&i18n::format_diag_poll_count(app.devices.len(), diag_lang));
         for d in &app.devices {
             console::print_line(&format!(
                 "    - {} | pct={:?}% | online={} | charging={} | sleeping={}",
@@ -1511,14 +1865,12 @@ fn run_tray_inner(diag: bool) -> i32 {
             ));
         }
         if let Some(wd) = app.widget_diag() {
-            print_widget_diag("首次轮询后挂件状态", &wd);
+            print_widget_diag(diag_tr.diag_after_poll_widget, &wd, diag_lang);
         }
         if let Some(r) = &poll_report {
-            print_sync_report("首次轮询后托盘更新", r);
+            print_sync_report(diag_tr.diag_after_poll_tray, r, diag_lang);
         }
-        console::print_line(
-            "诊断已就绪：请查看任务栏右下角 `[🖱️ 86%]` 挂件或托盘图标；右键菜单可切换模式或选『退出』，按 Ctrl+C 结束诊断。",
-        );
+        console::print_line(diag_tr.diag_ready);
     }
 
     app.sync_layout_timer();
@@ -1541,7 +1893,7 @@ fn run_tray_inner(diag: bool) -> i32 {
 
     if diag {
         DIAG_HWND.store(0, Ordering::SeqCst);
-        console::print_line("诊断模式已退出并清理托盘图标。");
+        console::print_line(diag_tr.diag_exited);
     }
     app.cleanup();
     msg.wParam.0 as i32
@@ -1562,6 +1914,8 @@ mod tests {
             online,
             sleeping: !online,
             connection: ConnectionMode::Wireless,
+            brand: Brand::Pulsar,
+            protocol: ProtocolKind::Compx17,
         }
     }
 
@@ -1638,7 +1992,14 @@ mod tests {
 
     #[test]
     fn formats_compact_tooltip_within_127_utf16_limit() {
-        assert_eq!(format_tooltip(&[]), "BatteryHub: 未检测到无线鼠标");
+        assert_eq!(
+            format_tooltip(&[], Lang::Zh),
+            "BatteryHub: 未检测到无线鼠标"
+        );
+        assert_eq!(
+            format_tooltip(&[], Lang::En),
+            "BatteryHub: No wireless mouse detected"
+        );
 
         let list = vec![
             dev(
@@ -1650,15 +2011,20 @@ mod tests {
             ),
             dev("b", "Scyrox V8s", Some(61), false, true),
         ];
-        assert_eq!(format_tooltip(&list), "TenZ 2.0: 75% | V8s: 61%");
+        assert_eq!(format_tooltip(&list, Lang::Zh), "TenZ 2.0: 75% | V8s: 61%");
+        assert_eq!(format_tooltip(&list, Lang::En), "TenZ 2.0: 75% | V8s: 61%");
 
         let charging_and_sleep = vec![
             dev("a", "Pulsar TenZ 2.0 Mini Misty Blue", Some(88), true, true),
             dev("b", "Scyrox V6s", Some(42), false, false),
         ];
         assert_eq!(
-            format_tooltip(&charging_and_sleep),
+            format_tooltip(&charging_and_sleep, Lang::Zh),
             "TenZ 2.0: 88% (充电) | V6s: 42% (休眠)"
+        );
+        assert_eq!(
+            format_tooltip(&charging_and_sleep, Lang::En),
+            "TenZ 2.0: 88% (Charging) | V6s: 42% (Sleep)"
         );
 
         // Long multi-device tooltip must truncate cleanly within 127 UTF-16 code units
@@ -1673,7 +2039,7 @@ mod tests {
                 )
             })
             .collect();
-        let tip = format_tooltip(&many);
+        let tip = format_tooltip(&many, Lang::En);
         assert!(tip.encode_utf16().count() <= 127);
     }
 
@@ -1700,5 +2066,37 @@ mod tests {
         assert_eq!(nid_uid.uFlags.0 & NIF_GUID.0, 0);
         assert_eq!(nid_uid.uID, FALLBACK_ICON_UID);
         assert_eq!(nid_uid.guidItem, GUID::zeroed());
+    }
+
+    #[test]
+    fn classifies_write_errors_with_concise_stage_tags() {
+        assert_eq!(
+            classify_write_error(&ProtocolError::WriteFailed {
+                stage: "online",
+                detail: "mouse offline or sleeping",
+            }),
+            WriteErrKind::Offline
+        );
+        assert_eq!(
+            classify_write_error(&ProtocolError::WriteFailed {
+                stage: "ack",
+                detail: "no write ACK and readback unchanged",
+            }),
+            WriteErrKind::Failed("ack")
+        );
+        assert_eq!(
+            classify_write_error(&ProtocolError::WriteFailed {
+                stage: "mismatch",
+                detail: "hardware readback did not match target",
+            }),
+            WriteErrKind::Failed("mismatch")
+        );
+        assert_eq!(
+            classify_write_error(&ProtocolError::WriteFailed {
+                stage: "readback",
+                detail: "post-write readback failed",
+            }),
+            WriteErrKind::Failed("readback")
+        );
     }
 }
