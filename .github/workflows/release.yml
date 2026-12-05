@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (locked)
+        run: cargo test --locked
+
+      - name: Build release executable (locked)
+        run: cargo build --release --locked
+
+      - name: Package release assets
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path release_assets, stage | Out-Null
+
+          Copy-Item target\release\battery_hub.exe release_assets\battery_hub.exe
+          Copy-Item target\release\battery_hub.exe stage\battery_hub.exe
+          Copy-Item README.md stage\README.md
+          Copy-Item LICENSE stage\LICENSE
+
+          $zipName = "battery_hub-$($env:TAG_NAME)-windows-x64.zip"
+          Compress-Archive -Path stage\* -DestinationPath "release_assets\$zipName" -Force
+
+          Get-FileHash "release_assets\battery_hub.exe", "release_assets\$zipName" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Path release_assets\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_assets/battery_hub.exe
+            release_assets/battery_hub-${{ github.ref_name }}-windows-x64.zip
+            release_assets/SHA256SUMS.txt

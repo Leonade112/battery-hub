@@ -1,0 +1,261 @@
+//! Minimal plain-text user settings (`settings.txt`, zero serde/JSON) + HKCU autostart helper.
+//!
+//! Stores display mode (`widget` | `tray`) and poll interval (`5` | `10` | `15` minutes).
+//! Autostart writes strictly to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` so the app
+//! launches with normal desktop user privileges (zero UAC/UIPI elevation conflicts).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
+use windows::core::w;
+
+/// Supported background polling intervals in minutes.
+pub const DEFAULT_POLL_INTERVAL_MINS: u32 = 10;
+
+/// Visual display mode chosen by the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayMode {
+    /// Default: native Win11 taskbar `[🖱️ 86%]` layered widget (falls back to tray icon if unavailable).
+    #[default]
+    TaskbarWidget,
+    /// Stage 2 classic 1-slot taskbar notification area digit icon only.
+    TrayIconOnly,
+}
+
+/// Normalizes a poll interval in minutes to one of the supported presets (`5`, `10`, `15`).
+pub const fn normalize_poll_interval_mins(mins: u32) -> u32 {
+    match mins {
+        5 | 10 | 15 => mins,
+        _ => DEFAULT_POLL_INTERVAL_MINS,
+    }
+}
+
+/// Persisted user settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppSettings {
+    pub display_mode: DisplayMode,
+    pub poll_interval_mins: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            display_mode: DisplayMode::TaskbarWidget,
+            poll_interval_mins: DEFAULT_POLL_INTERVAL_MINS,
+        }
+    }
+}
+
+impl AppSettings {
+    pub const fn poll_interval_ms(self) -> u32 {
+        normalize_poll_interval_mins(self.poll_interval_mins) * 60 * 1000
+    }
+
+    pub fn parse_str(content: &str) -> Self {
+        let mut settings = Self::default();
+        let cleaned = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+        for raw_line in cleaned.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("display_mode") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "tray" | "tray_only" | "trayicon" => {
+                        settings.display_mode = DisplayMode::TrayIconOnly;
+                    }
+                    "widget" | "taskbar" | "taskbar_widget" => {
+                        settings.display_mode = DisplayMode::TaskbarWidget;
+                    }
+                    _ => {}
+                }
+            } else if key.eq_ignore_ascii_case("poll_interval_mins")
+                && let Ok(mins) = v.trim().parse::<u32>()
+            {
+                settings.poll_interval_mins = normalize_poll_interval_mins(mins);
+            }
+        }
+        settings
+    }
+
+    pub fn serialize(&self) -> String {
+        let mode = match self.display_mode {
+            DisplayMode::TaskbarWidget => "widget",
+            DisplayMode::TrayIconOnly => "tray",
+        };
+        let mins = normalize_poll_interval_mins(self.poll_interval_mins);
+        format!(
+            "# battery_hub settings (display_mode=widget|tray, poll_interval_mins=5|10|15)\ndisplay_mode={mode}\npoll_interval_mins={mins}\n"
+        )
+    }
+
+    pub fn load_file(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse_str(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save_file(&self, path: &Path) -> bool {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(path, self.serialize()).is_ok() {
+            return true;
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let fb = PathBuf::from(local)
+                .join("battery_hub")
+                .join("settings.txt");
+            if fb != path {
+                if let Some(parent) = fb.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                return fs::write(fb, self.serialize()).is_ok();
+            }
+        }
+        false
+    }
+}
+
+/// Resolves default path for `settings.txt` next to the executable (with %LOCALAPPDATA% fallback).
+pub fn default_settings_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("settings.txt");
+        if candidate.exists() {
+            return candidate;
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let fb = PathBuf::from(local)
+                .join("battery_hub")
+                .join("settings.txt");
+            if fb.exists() {
+                return fb;
+            }
+        }
+        return candidate;
+    }
+    PathBuf::from("settings.txt")
+}
+
+/// Formats a quoted HKCU Run command string for `exe_path`.
+pub fn format_autostart_command(exe_path: &Path) -> String {
+    format!("\"{}\"", exe_path.display())
+}
+
+/// Returns `true` if `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryHub` is set.
+pub fn is_autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut size = 0u32;
+        let ok = RegGetValueW(
+            hkey,
+            None,
+            w!("BatteryHub"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && size > 2
+    }
+}
+
+/// Enables or disables desktop-user autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn set_autostart_enabled(enable: bool) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format_autostart_command(&exe);
+                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
+                RegSetValueExW(hkey, w!("BatteryHub"), Some(0), REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
+            }
+        } else {
+            let err = RegDeleteValueW(hkey, w!("BatteryHub"));
+            err.is_ok() || err == ERROR_FILE_NOT_FOUND
+        };
+
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_serializes_display_mode_and_poll_interval() {
+        let def = AppSettings::parse_str("");
+        assert_eq!(def.display_mode, DisplayMode::TaskbarWidget);
+        assert_eq!(def.poll_interval_mins, 10);
+        assert_eq!(def.poll_interval_ms(), 600_000);
+
+        let custom = AppSettings {
+            display_mode: DisplayMode::TrayIconOnly,
+            poll_interval_mins: 5,
+        };
+        let s = custom.serialize();
+        let roundtrip = AppSettings::parse_str(&s);
+        assert_eq!(roundtrip, custom);
+        assert_eq!(roundtrip.poll_interval_ms(), 300_000);
+
+        let raw = "\u{FEFF}# comment\n\ndisplay_mode = TRAY\npoll_interval_mins = 15\n";
+        let p = AppSettings::parse_str(raw);
+        assert_eq!(p.display_mode, DisplayMode::TrayIconOnly);
+        assert_eq!(p.poll_interval_mins, 15);
+        assert_eq!(p.poll_interval_ms(), 900_000);
+
+        // Unsupported poll interval safely falls back to 10 minutes
+        assert_eq!(
+            AppSettings::parse_str("poll_interval_mins=99").poll_interval_mins,
+            10
+        );
+
+        // Quoted HKCU Run command handles spaces safely
+        assert_eq!(
+            format_autostart_command(Path::new(r"D:\my tools\battery_hub.exe")),
+            "\"D:\\my tools\\battery_hub.exe\""
+        );
+    }
+}

@@ -1,0 +1,32 @@
+#pragma code_page(65001)
+
+1 ICON "app.ico"
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "BatteryHub"
+            VALUE "FileDescription",  "BatteryHub Wireless Mouse Battery Monitor"
+            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "InternalName",     "battery_hub"
+            VALUE "OriginalFilename", "battery_hub.exe"
+            VALUE "ProductName",      "BatteryHub"
+            VALUE "ProductVersion",   "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

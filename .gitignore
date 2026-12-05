@@ -1,0 +1,31 @@
+# Rust build outputs
+/target/
+
+# Local distribution & packaging outputs
+/dist/
+/release_assets/
+
+# Local reference materials
+/_refs/
+
+# Binaries, backups, debug symbols & compiled Windows resources
+*.exe
+*.old.exe
+*.pdb
+*.res
+
+# Local runtime state & user configuration files
+battery_cache.txt
+settings.txt
+custom_devices.txt
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.bak
+*.swp
+.vscode/
+.idea/
