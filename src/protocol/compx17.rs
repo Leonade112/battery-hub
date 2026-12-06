@@ -235,7 +235,10 @@ pub const fn dpi_limits(sensor: SensorKind) -> (u32, u32, u32) {
         SensorKind::Pulsar3950 => (50, 32_000, 50), // 50 (<=30k), 100 (>30k)
         SensorKind::Scyrox3950 => (50, 30_000, 50),
         SensorKind::AtkStep50 => (100, 30_000, 50),
-        SensorKind::Native => (50, 32_000, 50),
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => (50, 32_000, 50),
     }
 }
 
@@ -285,7 +288,10 @@ pub fn align_dpi(sensor: SensorKind, dpi: u32) -> u32 {
         SensorKind::Scyrox3950 | SensorKind::AtkStep50 => {
             ((clamped + 25) / 50 * 50).clamp(min_dpi, max_dpi)
         }
-        SensorKind::Native => clamped,
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => clamped,
     }
 }
 
@@ -427,7 +433,10 @@ pub fn encode_dpi_stage(sensor: SensorKind, dpi: u32) -> Option<Vec<u8>> {
                 .wrapping_sub(flags);
             Some(vec![low, low, flags, seal])
         }
-        SensorKind::Native => None,
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => None,
     }
 }
 
@@ -500,7 +509,10 @@ pub fn decode_dpi_stage(sensor: SensorKind, data: &[u8]) -> Option<u32> {
             }
             (50..=60_000).contains(&dpi).then_some(dpi)
         }
-        SensorKind::Native => None,
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => None,
     }
 }
 
@@ -531,7 +543,10 @@ pub fn decode_lod_mm(sensor: SensorKind, code: u8) -> Option<f32> {
             5 => Some(1.6),
             _ => None,
         },
-        SensorKind::Native => None,
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => None,
     }
 }
 
@@ -556,7 +571,10 @@ pub fn encode_lod_tenths(sensor: SensorKind, tenths_mm: u8) -> Option<u8> {
             16 => Some(5),
             _ => None,
         },
-        SensorKind::Native => None,
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => None,
     }
 }
 
@@ -569,7 +587,10 @@ pub fn supported_lod_tenths(sensor: SensorKind) -> Vec<u8> {
         | SensorKind::AtkStep50 => (7..=17).collect(),
         SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => vec![7, 10, 20],
         SensorKind::Scyrox3955 => vec![7, 9, 12, 14, 16],
-        SensorKind::Native => Vec::new(),
+        SensorKind::Wlmouse26k
+        | SensorKind::Wlmouse30k
+        | SensorKind::Wlmouse50k
+        | SensorKind::Native => Vec::new(),
     }
 }
 
@@ -579,7 +600,7 @@ pub fn supported_sleep_secs(brand: Brand) -> Vec<u16> {
         // Official Pulsar Bibimbap (`LightOffTimeOptions` without 2m) & Scyrox CompX
         Brand::Pulsar | Brand::Scyrox => vec![10, 30, 60, 300, 600, 1800],
         // Official OpenMouse ATK CompX (`SLEEP_SECONDS`)
-        Brand::Atk => vec![30, 60, 120, 300, 600, 1800],
+        Brand::Atk | Brand::Wlmouse => vec![30, 60, 120, 300, 600, 1800],
     }
 }
 
@@ -590,7 +611,7 @@ fn is_valid_sleep_secs(brand: Brand, secs: u16) -> bool {
     }
     match brand {
         Brand::Pulsar | Brand::Scyrox => matches!(secs, 10 | 30 | 60 | 120 | 300 | 600 | 1800),
-        Brand::Atk => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
+        Brand::Atk | Brand::Wlmouse => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
     }
 }
 
@@ -627,10 +648,12 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     let angle_register_verified = match spec.brand {
         Brand::Pulsar | Brand::Scyrox => true,
         Brand::Atk => info.cid_mid != Some((1, 3)),
+        Brand::Wlmouse => false,
     };
 
     WriteCaps {
         writable: true,
+        can_edit_dpi: true,
         dpi_min,
         dpi_max,
         dpi_button_step,
@@ -1477,6 +1500,7 @@ mod tests {
             sensor_kind: Some(SensorKind::Pulsar3955),
             max_polling_rate_hz: max_hz,
             cid_mid: Some((87, 107)),
+            ..Default::default()
         };
         (spec, info)
     }

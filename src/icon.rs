@@ -30,6 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::registry::Brand;
+
 /// Supersampling factor (4x4 = 16 subpixels averaged per final icon pixel).
 pub const SUPERSAMPLE_SCALE: usize = 4;
 
@@ -47,12 +49,46 @@ impl Rgb {
     }
 }
 
-/// Visual state represented by the 1-slot taskbar tray icon.
+/// Visual state represented by one tray icon slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IconVisualState {
     pub percent: Option<u8>,
     pub charging: bool,
     pub sleeping: bool,
+}
+
+/// Optional top-edge identification cue rendered ONLY when 2+ mice share Tray Icon Only mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayDeviceBadge {
+    pub tag: [char; 2],
+    pub accent: Rgb,
+}
+
+/// Distinct, Win11-harmonized accent color per brand & per-brand occurrence index so multiple
+/// mice (even two mice from the same brand) are immediately distinguishable in Tray Icon Only mode.
+pub const fn brand_accent_color(brand: Brand, brand_slot: usize, light_taskbar: bool) -> Rgb {
+    let alt = (brand_slot % 2) == 1;
+    match (brand, alt, light_taskbar) {
+        (Brand::Pulsar, false, true) => Rgb::new(0x00, 0x67, 0xC0),
+        (Brand::Pulsar, false, false) => Rgb::new(0x4C, 0xC2, 0xFF),
+        (Brand::Pulsar, true, true) => Rgb::new(0x00, 0x89, 0x7B),
+        (Brand::Pulsar, true, false) => Rgb::new(0x4D, 0xD0, 0xE1),
+
+        (Brand::Scyrox, false, true) => Rgb::new(0x7B, 0x42, 0xBC),
+        (Brand::Scyrox, false, false) => Rgb::new(0xC0, 0x99, 0xFF),
+        (Brand::Scyrox, true, true) => Rgb::new(0x3F, 0x51, 0xB5),
+        (Brand::Scyrox, true, false) => Rgb::new(0x8C, 0x9E, 0xFF),
+
+        (Brand::Atk, false, true) => Rgb::new(0xD9, 0x6B, 0x00),
+        (Brand::Atk, false, false) => Rgb::new(0xFF, 0xB0, 0x4D),
+        (Brand::Atk, true, true) => Rgb::new(0xB5, 0x82, 0x00),
+        (Brand::Atk, true, false) => Rgb::new(0xFF, 0xD5, 0x4F),
+
+        (Brand::Wlmouse, false, true) => Rgb::new(0xC9, 0x2A, 0x5B),
+        (Brand::Wlmouse, false, false) => Rgb::new(0xFF, 0x6B, 0x9D),
+        (Brand::Wlmouse, true, true) => Rgb::new(0xD8, 0x43, 0x15),
+        (Brand::Wlmouse, true, false) => Rgb::new(0xFF, 0x8A, 0x65),
+    }
 }
 
 struct OwnedDc(HDC);
@@ -269,6 +305,41 @@ fn bar_reserved_px(size: usize, has_percent: bool) -> usize {
     size.saturating_sub(bar_top_px)
 }
 
+/// Top multi-device strip bounds in 4x subpixels (used at `< 24px` where micro-text would blur).
+fn top_strip_bounds_hi(size: usize) -> (f32, f32, f32, f32) {
+    let hi = (size * SUPERSAMPLE_SCALE) as f32;
+    let scale = (size as f32) / 16.0;
+    let margin_x = (1.5 * scale).max(1.0).round() * (SUPERSAMPLE_SCALE as f32);
+    let top_pad = if size >= 20 {
+        (SUPERSAMPLE_SCALE as f32) * 0.5
+    } else {
+        0.0
+    };
+    let strip_h = (1.5 * scale * (SUPERSAMPLE_SCALE as f32)).clamp(5.5, 9.0);
+    (
+        margin_x,
+        (hi - margin_x).max(margin_x + 4.0),
+        top_pad,
+        top_pad + strip_h,
+    )
+}
+
+/// Height in physical pixels reserved at the top for the multi-device badge (strip or 2-char tag).
+#[inline]
+fn top_badge_reserved_px(size: usize, has_badge: bool) -> usize {
+    if !has_badge {
+        return 0;
+    }
+    if size >= 24 {
+        // Reserve top band for crisp 2-char uppercase tag (e.g. 6px @ 24px, 8px @ 32px).
+        ((size as f32) * 0.27).round().clamp(6.0, 14.0) as usize
+    } else {
+        let (_, _, _, y1_hi) = top_strip_bounds_hi(size);
+        let strip_bot = (y1_hi / (SUPERSAMPLE_SCALE as f32)).ceil() as usize;
+        strip_bot + 1
+    }
+}
+
 /// Signed distance to a horizontal full-pill capsule `[x0..x1] x [y0..y1]` in 4x subpixel coordinates.
 #[inline]
 fn pill_sdf(px: f32, py: f32, x0: f32, x1: f32, y0: f32, y1: f32) -> f32 {
@@ -283,12 +354,24 @@ fn pill_sdf(px: f32, py: f32, x0: f32, x1: f32, y0: f32, y1: f32) -> f32 {
 }
 
 /// Composes final premultiplied BGRA pixel buffer (`size x size x 4`) from pure text coverage
-/// alpha (`0..255`) plus a slender Fluent accent micro progress bar along the bottom edge.
+/// alpha (`0..255`), optional multi-device top badge (distinct color strip at <24px or crisp 2-char
+/// tag at >=24px), plus a slender Fluent accent micro progress bar along the bottom edge.
+#[cfg(test)]
 pub fn compose_tray_bgra(
     size: usize,
     text_alpha: &[u8],
     state: IconVisualState,
     light_taskbar: bool,
+) -> Vec<u32> {
+    compose_tray_bgra_with_badge(size, text_alpha, state, light_taskbar, None)
+}
+
+fn compose_tray_bgra_with_badge(
+    size: usize,
+    text_alpha: &[u8],
+    state: IconVisualState,
+    light_taskbar: bool,
+    badge: Option<TrayDeviceBadge>,
 ) -> Vec<u32> {
     let mut pixels = vec![0u32; size * size];
     if text_alpha.len() < size * size || size == 0 {
@@ -299,6 +382,53 @@ pub fn compose_tray_bgra(
     for (dst, &alpha) in pixels.iter_mut().zip(text_alpha.iter()) {
         if alpha > 0 {
             *dst = premul_bgra_u32(text_rgb, alpha);
+        }
+    }
+
+    if let Some(b) = badge {
+        if size >= 24 {
+            let tag_str: String = b.tag.iter().filter(|&&c| c != ' ').collect();
+            let top_zone = top_badge_reserved_px(size, true);
+            let tag_hi = rasterize_top_tag_4x_alpha(size, &tag_str, top_zone);
+            let tag_lo =
+                downsample_4x_box(&tag_hi, size * SUPERSAMPLE_SCALE, size * SUPERSAMPLE_SCALE);
+            let tag_opacity: u32 = if state.sleeping { 185 } else { 255 };
+            for (dst, &a_raw) in pixels.iter_mut().zip(tag_lo.iter()) {
+                if a_raw > 0 {
+                    let a = ((u32::from(a_raw) * tag_opacity + 127) / 255) as u8;
+                    if a > 0 {
+                        *dst = blend_premul_over(*dst, premul_bgra_u32(b.accent, a));
+                    }
+                }
+            }
+        } else {
+            let (sx0_hi, sx1_hi, sy0_hi, sy1_hi) = top_strip_bounds_hi(size);
+            let y_end = ((sy1_hi / (SUPERSAMPLE_SCALE as f32)).ceil() as usize).min(size);
+            let max_a: u32 = if state.sleeping { 175 } else { 255 };
+            for dy in 0..y_end {
+                for dx in 0..size {
+                    let mut cov = 0u32;
+                    let sx0 = (dx * SUPERSAMPLE_SCALE) as f32;
+                    let sy0 = (dy * SUPERSAMPLE_SCALE) as f32;
+                    for oy in 0..SUPERSAMPLE_SCALE {
+                        let py = sy0 + (oy as f32) + 0.5;
+                        for ox in 0..SUPERSAMPLE_SCALE {
+                            let px = sx0 + (ox as f32) + 0.5;
+                            if pill_sdf(px, py, sx0_hi, sx1_hi, sy0_hi, sy1_hi) <= 0.0 {
+                                cov += 1;
+                            }
+                        }
+                    }
+                    if cov > 0 {
+                        let a = ((cov * max_a + 8) / 16).min(255) as u8;
+                        if a > 0 {
+                            let idx = dy * size + dx;
+                            pixels[idx] =
+                                blend_premul_over(pixels[idx], premul_bgra_u32(b.accent, a));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -524,15 +654,19 @@ fn draw_crisp_zero_4x(
 
 /// Renders `"100"` using crisp pixel-aligned compact digits with guaranteed `>= 1` physical pixel
 /// transparent spacing between `'1'`, `'0'`, `'0'` and balanced breathing margins on all sides.
-fn rasterize_crisp_100_4x(size: usize, text_zone_px: usize) -> Vec<u8> {
+fn rasterize_crisp_100_4x(size: usize, zone_y0_px: usize, zone_h_px: usize) -> Vec<u8> {
     let hi_w = size * SUPERSAMPLE_SCALE;
     let mut dst = vec![0u8; hi_w * hi_w];
-    if size < 16 || text_zone_px < 9 {
+    if size < 16 || zone_h_px < 7 {
         return dst;
     }
 
-    let digit_h =
-        (((size as f32) * 0.56).round() as usize).clamp(9, text_zone_px.saturating_sub(2).max(9));
+    let max_h = if zone_h_px >= 11 {
+        zone_h_px.saturating_sub(2).max(9)
+    } else {
+        zone_h_px
+    };
+    let digit_h = (((size as f32) * 0.56).round() as usize).clamp(7, max_h);
     let zero_w = (((size as f32) * 0.25).round() as usize).clamp(4, 16);
     let one_w = if size < 20 {
         2
@@ -545,7 +679,7 @@ fn rasterize_crisp_100_4x(size: usize, text_zone_px: usize) -> Vec<u8> {
 
     let total_w = one_w + gap + zero_w + gap + zero_w;
     let x0 = size.saturating_sub(total_w) / 2;
-    let y0 = text_zone_px.saturating_sub(digit_h) / 2;
+    let y0 = zone_y0_px + zone_h_px.saturating_sub(digit_h) / 2;
 
     let stroke_f = ((size as f32) / 16.0).clamp(1.0, 4.0);
     let solid = (stroke_f.floor() as usize).max(1);
@@ -561,10 +695,145 @@ fn rasterize_crisp_100_4x(size: usize, text_zone_px: usize) -> Vec<u8> {
     dst
 }
 
+/// Rasterizes a miniature 2-char uppercase device tag (e.g. `T2`, `BX`, `V8`) at 4x resolution
+/// centered inside the top `top_zone_px` band of a `>= 24px` multi-device tray icon.
+fn rasterize_top_tag_4x_alpha(size: usize, tag: &str, top_zone_px: usize) -> Vec<u8> {
+    let hi = size * SUPERSAMPLE_SCALE;
+    let mut dst = vec![0u8; hi * hi];
+    if size < 24 || top_zone_px < 5 || tag.is_empty() {
+        return dst;
+    }
+    let mut wide: Vec<u16> = tag.encode_utf16().collect();
+    let zone_hi = top_zone_px * SUPERSAMPLE_SCALE;
+    let target_max_w = hi.saturating_sub(2 * SUPERSAMPLE_SCALE).max(8);
+    let target_max_h = zone_hi.saturating_sub(4).max(8);
+    let sw = hi * 2;
+    let sh = hi * 2;
+
+    unsafe {
+        let dc = OwnedDc(CreateCompatibleDC(None));
+        if dc.0.0.is_null() {
+            return dst;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: sw as i32,
+                biHeight: -(sh as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            return dst;
+        };
+        let _bmp_guard = OwnedGdiObj(HGDIOBJ(bmp.0));
+        let old_bmp = SelectObject(dc.0, HGDIOBJ(bmp.0));
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, sw * sh);
+
+        let mut font_h = ((target_max_h as f32) * 1.45).round() as i32;
+        let mut luma = vec![0u8; sw * sh];
+        let mut final_bounds = None;
+
+        for _ in 0..4 {
+            px.fill(0);
+            let font = CreateFontW(
+                -font_h.max(8),
+                0,
+                0,
+                0,
+                700, // SemiBold/Bold keeps tiny 6-8px 2-char tag high contrast
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_TT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                w!("Segoe UI Variable Text"),
+            );
+            let _font_guard = OwnedGdiObj(HGDIOBJ(font.0));
+            let old_font = SelectObject(dc.0, HGDIOBJ(font.0));
+            SetBkMode(dc.0, TRANSPARENT);
+            SetTextColor(dc.0, COLORREF(0x00FF_FFFF));
+            let mut rc = RECT {
+                left: (hi / 4) as i32,
+                top: (hi / 4) as i32,
+                right: sw as i32,
+                bottom: sh as i32,
+            };
+            DrawTextW(
+                dc.0,
+                &mut wide,
+                &mut rc,
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX,
+            );
+            let _ = GdiFlush();
+            SelectObject(dc.0, old_font);
+
+            for (dst_a, &rgb) in luma.iter_mut().zip(px.iter()) {
+                let r = ((rgb >> 16) & 0xFF) as u8;
+                let g = ((rgb >> 8) & 0xFF) as u8;
+                let b = (rgb & 0xFF) as u8;
+                *dst_a = r.max(g).max(b);
+            }
+            let Some(bounds) = find_ink_bounds(&luma, sw, sh) else {
+                break;
+            };
+            let ink_w = bounds.2 - bounds.0 + 1;
+            let ink_h = bounds.3 - bounds.1 + 1;
+            final_bounds = Some(bounds);
+            if ink_w <= target_max_w && ink_h <= target_max_h {
+                break;
+            }
+            let sx = if ink_w > target_max_w {
+                (target_max_w as f32) / (ink_w as f32)
+            } else {
+                1.0
+            };
+            let sy = if ink_h > target_max_h {
+                (target_max_h as f32) / (ink_h as f32)
+            } else {
+                1.0
+            };
+            font_h = ((font_h as f32) * sx.min(sy) * 0.94).floor().max(8.0) as i32;
+        }
+
+        SelectObject(dc.0, old_bmp);
+
+        if let Some((min_x, min_y, max_x, max_y)) = final_bounds {
+            let ink_w = (max_x - min_x + 1).min(hi);
+            let ink_h = (max_y - min_y + 1).min(zone_hi);
+            let dst_x0 = (hi - ink_w) / 2;
+            let dst_y0 = (zone_hi - ink_h) / 2;
+            for y in 0..ink_h {
+                let src_row = (min_y + y) * sw + min_x;
+                let dst_row = (dst_y0 + y) * hi + dst_x0;
+                dst[dst_row..dst_row + ink_w].copy_from_slice(&luma[src_row..src_row + ink_w]);
+            }
+        }
+    }
+    dst
+}
+
 /// Renders the text at 4x resolution onto an oversized scratch DIB (or pixel-aligned compact
 /// digits for `"100"`), optically crops and centers the ink inside the text zone above the
 /// slender bottom micro progress bar, and returns the `4*size x 4*size` grayscale coverage buffer.
+#[cfg(test)]
 pub fn rasterize_text_4x_alpha(size: usize, state: IconVisualState) -> Vec<u8> {
+    rasterize_text_4x_alpha_in_zone(size, state, false)
+}
+
+fn rasterize_text_4x_alpha_in_zone(
+    size: usize,
+    state: IconVisualState,
+    has_top_badge: bool,
+) -> Vec<u8> {
     let hi = size * SUPERSAMPLE_SCALE;
     let mut dst = vec![0u8; hi * hi];
     if size == 0 {
@@ -572,24 +841,36 @@ pub fn rasterize_text_4x_alpha(size: usize, state: IconVisualState) -> Vec<u8> {
     }
 
     let label = format_icon_label(state.percent);
+    let top_px = top_badge_reserved_px(size, has_top_badge);
     let bar_px = bar_reserved_px(size, state.percent.is_some());
-    let gap_px = if bar_px > 0 { (size / 12).max(1) } else { 0 };
-    let text_zone_px = size.saturating_sub(bar_px + gap_px).max(8);
+    let gap_px = if bar_px > 0 {
+        if has_top_badge && size < 24 {
+            1
+        } else {
+            (size / 12).max(1)
+        }
+    } else {
+        0
+    };
+    let text_zone_px = size.saturating_sub(top_px + bar_px + gap_px).max(7);
 
     // For `"100"`, use pixel-aligned compact digits so `1`, `0`, `0` always maintain >= 1 physical
     // pixel of clean transparent separation with zero downsampling blur or adhesion.
     if label.len() >= 3 {
-        return rasterize_crisp_100_4x(size, text_zone_px);
+        return rasterize_crisp_100_4x(size, top_px, text_zone_px);
     }
 
     let mut wide: Vec<u16> = label.encode_utf16().collect();
+    let top_hi = top_px * SUPERSAMPLE_SCALE;
     let text_zone_hi = text_zone_px * SUPERSAMPLE_SCALE;
     let margin_x_px = (size / 12).max(1);
     let target_max_w = hi
         .saturating_sub(margin_x_px * 2 * SUPERSAMPLE_SCALE)
         .max(8);
     // Target ~9.5 logical px ink height (58% of icon size) for generous breathing margins.
-    let desired_ink_h = (((size as f32) * 0.58 * (SUPERSAMPLE_SCALE as f32)).round() as usize)
+    let height_ratio = if has_top_badge { 0.48 } else { 0.58 };
+    let desired_ink_h = (((size as f32) * height_ratio * (SUPERSAMPLE_SCALE as f32)).round()
+        as usize)
         .min(text_zone_hi.saturating_sub(4).max(4));
     let target_max_h = desired_ink_h.max(4);
 
@@ -703,7 +984,7 @@ pub fn rasterize_text_4x_alpha(size: usize, state: IconVisualState) -> Vec<u8> {
             let ink_w = (max_x - min_x + 1).min(hi);
             let ink_h = (max_y - min_y + 1).min(text_zone_hi);
             let dst_x0 = (hi - ink_w) / 2;
-            let dst_y0 = (text_zone_hi - ink_h) / 2;
+            let dst_y0 = top_hi + (text_zone_hi - ink_h) / 2;
             for y in 0..ink_h {
                 let src_row = (min_y + y) * sw + min_x;
                 let dst_row = (dst_y0 + y) * hi + dst_x0;
@@ -734,25 +1015,37 @@ fn load_fallback_app_icon() -> Option<HICON> {
     }
 }
 
-/// Renders a complete 4x-supersampled Win32 `HICON` with explicit zeroed monochrome AND-mask,
+/// Renders a complete 4x-supersampled Win32 `HICON` with explicit monochrome AND-mask,
 /// `GdiFlush()` synchronization, non-zero pixel check, and `LoadIconW(IDI_APPLICATION)` fallback.
 /// Caller owns `result.hicon` and MUST destroy it via `DestroyIcon` after replacing/exiting.
+#[cfg(test)]
 pub fn render_tray_icon_checked(
     size: i32,
     state: IconVisualState,
     light_taskbar: bool,
 ) -> IconRenderResult {
+    render_tray_icon_with_badge(size, state, light_taskbar, None)
+}
+
+/// Renders a 4x-supersampled Win32 `HICON`, optionally adding a top multi-device identification
+/// cue (`badge = Some(...)` when 2+ mice share Tray Icon Only mode).
+pub fn render_tray_icon_with_badge(
+    size: i32,
+    state: IconVisualState,
+    light_taskbar: bool,
+    badge: Option<TrayDeviceBadge>,
+) -> IconRenderResult {
     let size_u = size.clamp(16, 64) as usize;
     let size_i = size_u as i32;
     let total_pixels = size_u * size_u;
 
-    let hi_alpha = rasterize_text_4x_alpha(size_u, state);
+    let hi_alpha = rasterize_text_4x_alpha_in_zone(size_u, state, badge.is_some());
     let lo_alpha = downsample_4x_box(
         &hi_alpha,
         size_u * SUPERSAMPLE_SCALE,
         size_u * SUPERSAMPLE_SCALE,
     );
-    let bgra = compose_tray_bgra(size_u, &lo_alpha, state, light_taskbar);
+    let bgra = compose_tray_bgra_with_badge(size_u, &lo_alpha, state, light_taskbar, badge);
     let nonzero_alpha_pixels = bgra.iter().filter(|&&p| (p >> 24) > 0).count();
 
     let custom_icon = if nonzero_alpha_pixels > 0 {
@@ -1116,6 +1409,46 @@ mod tests {
                 segments, 3,
                 "100 at {size}px must have 3 cleanly separated digits (1, 0, 0), got {segments} segments"
             );
+        }
+
+        // Also verify 100 WITH multi-device top badge maintains 3 cleanly separated digits & zero halo!
+        let badge = TrayDeviceBadge {
+            tag: ['B', '2'],
+            accent: brand_accent_color(Brand::Wlmouse, 0, true),
+        };
+        for &size in &[16usize, 20, 24, 32] {
+            let hi = rasterize_text_4x_alpha_in_zone(size, state, true);
+            let lo = downsample_4x_box(&hi, size * SUPERSAMPLE_SCALE, size * SUPERSAMPLE_SCALE);
+            let top_px = top_badge_reserved_px(size, true);
+            let bar_top = size - bar_reserved_px(size, true);
+            let mut segments = 0usize;
+            let mut in_seg = false;
+            for x in 0..size {
+                let col_has_ink = (top_px..bar_top).any(|y| lo[y * size + x] > 0);
+                if col_has_ink && !in_seg {
+                    segments += 1;
+                    in_seg = true;
+                } else if !col_has_ink {
+                    in_seg = false;
+                }
+            }
+            assert_eq!(
+                segments, 3,
+                "multi-device badged 100 at {size}px must keep 3 cleanly separated digits, got {segments}"
+            );
+            let bgra = compose_tray_bgra_with_badge(size, &lo, state, true, Some(badge));
+            // Top badge region must contain non-zero accent pixels
+            assert!(
+                bgra[..top_px * size].iter().any(|&p| (p >> 24) > 100),
+                "expected visible top multi-device badge at {size}px"
+            );
+            let res = render_tray_icon_with_badge(size as i32, state, true, Some(badge));
+            assert!(!res.used_fallback_app_icon);
+            if let Some(h) = res.hicon {
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
         }
     }
 }

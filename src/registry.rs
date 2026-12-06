@@ -9,6 +9,7 @@ pub const VID_PULSAR: u16 = 0x3710;
 pub const VID_SCYROX_V2: u16 = 0x395A;
 pub const VID_ATK: u16 = 0x373B;
 pub const VID_COMPX: u16 = 0x3554;
+pub const VID_WLMOUSE: u16 = 0x36A7;
 
 /// Physical transport mode of a specific USB PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub enum Brand {
     Pulsar,
     Scyrox,
     Atk,
+    Wlmouse,
 }
 
 /// Wire protocol family spoken by a device's vendor HID collection.
@@ -47,9 +49,14 @@ pub enum ProtocolKind {
     /// CompX / Nordic nRF54L15 64-byte Report 0x08 (`FF05:0001`, command `0x72`).
     /// Used by ATK Zero and newer nRF54L15 BITMOUSE devices.
     Nordic54,
+    /// WLmouse (`VID 0x36A7`) CompX Feature Report 0 (`FFFF:0000`, `feature_len <= 65`).
+    /// Covers Beast X 8K / Mini / Pro / Max / Mini Pro / Beast G / Miao / Sword X / Strider / Ying / Huan / Huan M / Beast X V2 / 1K Receiver.
+    Wlmouse,
+    /// WLmouse Gen.1 Beast X 4K (`0xA887` / `0xA888`) Interrupt Report 0x04 (`0x1A` battery + `0x05` settings, read-only).
+    Wlmouse4k,
 }
 
-/// Sensor DPI and LOD encoding profile for CompX 17-byte flash layouts.
+/// Sensor DPI and LOD encoding profile for CompX 17-byte flash layouts and WLmouse tiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensorKind {
     /// Pulsar XS-1 (`x1`): 4B DPI at `0x000C` (10..32000), LOD codes `3=0.7, 1=1.0, 2=2.0 mm`.
@@ -68,6 +75,12 @@ pub enum SensorKind {
     AtkStep50,
     /// ATK PAW3955Master (F1 Ultimate 2.0+ / F1 V3+): 6B LE DPI at `0x1B00` (50..40000), LOD `(code+6)/10 mm`.
     AtkPaw3955Master,
+    /// WLmouse 26,000 DPI tier (PAW3395: Beast X 8K / Mini / 4K): 50..=26000 (step 50), LOD `1.0 / 2.0 mm`.
+    Wlmouse26k,
+    /// WLmouse 30,000 DPI tier (PAW3950 HS: Beast X Pro / Max / Mini Pro / Beast G / Miao / Sword X / Strider / Ying / Huan): 50..=30000 (step 50), LOD `0.7 / 1.0 / 2.0 mm`.
+    Wlmouse30k,
+    /// WLmouse 50,000 DPI tier (Beast X V2 / Huan M): 50..=50000 (native 1-DPI step), LODMulti `0.7..=1.7 mm`.
+    Wlmouse50k,
     /// Protocol does not use CompX flash sensor tables (e.g. Scyrox64 / Nordic54).
     Native,
 }
@@ -799,6 +812,262 @@ pub const KNOWN_DEVICES: &[DeviceSpec] = &[
         ProtocolKind::Nordic54,
         SensorKind::Native,
     ),
+    // =========================================================================
+    // 6. WLmouse (`VID 0x36A7`, verified against gm.wlmouse.gg/Config/env-models.json & OpenMouse)
+    // =========================================================================
+    entry(
+        VID_WLMOUSE,
+        0xA856,
+        "WLmouse Beast X V2",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse50k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA857,
+        "WLmouse Beast X V2",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse50k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA863,
+        "WLmouse Huan",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA864,
+        "WLmouse Huan",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA859,
+        "WLmouse Huan M",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse50k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA860,
+        "WLmouse Beast G",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA861,
+        "WLmouse Beast G",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA866,
+        "WLmouse Beast Miao",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA867,
+        "WLmouse Beast Miao",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA868,
+        "WLmouse Beast X Mini Pro",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA869,
+        "WLmouse Beast X Mini Pro",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA870,
+        "WLmouse Beast X Pro",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA871,
+        "WLmouse Beast X Pro",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA872,
+        "WLmouse Strider",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA873,
+        "WLmouse Strider",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA874,
+        "WLmouse Ying",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA875,
+        "WLmouse Ying",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA878,
+        "WLmouse Sword X",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA879,
+        "WLmouse Sword X",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA880,
+        "WLmouse Beast X Max",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA881,
+        "WLmouse Beast X Max",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA882,
+        "WLmouse 1K Receiver",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse30k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA883,
+        "WLmouse Beast X 8K",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse26k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA884,
+        "WLmouse Beast X 8K",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse26k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA885,
+        "WLmouse Beast X Mini",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse26k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA886,
+        "WLmouse Beast X Mini",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse,
+        SensorKind::Wlmouse26k,
+    ),
+    // Gen.1 Beast X 4K (`0xA887` wireless / `0xA888` wired): Interrupt Report 0x04, read-only.
+    entry(
+        VID_WLMOUSE,
+        0xA887,
+        "WLmouse Beast X 4K",
+        Brand::Wlmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Wlmouse4k,
+        SensorKind::Wlmouse26k,
+    ),
+    entry(
+        VID_WLMOUSE,
+        0xA888,
+        "WLmouse Beast X 4K",
+        Brand::Wlmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Wlmouse4k,
+        SensorKind::Wlmouse26k,
+    ),
 ];
 
 /// Looks up a static device descriptor by `(VID, PID)` with zero heap allocation.
@@ -815,7 +1084,10 @@ pub const fn lookup_device(vid: u16, pid: u16) -> Option<&'static DeviceSpec> {
 
 /// Returns true if `vid` belongs to one of the target wireless mouse vendors (useful in `--probe`).
 pub const fn is_known_mouse_vendor(vid: u16) -> bool {
-    matches!(vid, VID_PULSAR | VID_SCYROX_V2 | VID_ATK | VID_COMPX)
+    matches!(
+        vid,
+        VID_PULSAR | VID_SCYROX_V2 | VID_ATK | VID_COMPX | VID_WLMOUSE
+    )
 }
 
 /// Refines a CompX 17-byte device's model name and sensor codec using runtime `(CID, MID)`
@@ -829,6 +1101,7 @@ pub const fn refine_compx_identity(
         Brand::Pulsar => lookup_pulsar_cid_mid(cid, mid),
         Brand::Atk => lookup_atk_cid_mid(cid, mid),
         Brand::Scyrox => lookup_scyrox_compx_cid_mid(cid, mid),
+        Brand::Wlmouse => None,
     }
 }
 
@@ -980,13 +1253,73 @@ pub const fn lookup_scyrox_v2_paired(vid: u16, pid: u16) -> Option<&'static str>
     }
 }
 
+/// Resolves a WLmouse paired mouse PID (returned by `target=1, page=0, cmd=0x8B` on 1K / 8K dongles).
+pub const fn lookup_wlmouse_paired_pid(pid: u16) -> Option<(&'static str, SensorKind)> {
+    match pid {
+        0xA856 | 0xA857 => Some(("WLmouse Beast X V2", SensorKind::Wlmouse50k)),
+        0xA859 => Some(("WLmouse Huan M", SensorKind::Wlmouse50k)),
+        0xA860 | 0xA861 => Some(("WLmouse Beast G", SensorKind::Wlmouse30k)),
+        0xA863 | 0xA864 => Some(("WLmouse Huan", SensorKind::Wlmouse30k)),
+        0xA866 | 0xA867 => Some(("WLmouse Beast Miao", SensorKind::Wlmouse30k)),
+        0xA868 | 0xA869 => Some(("WLmouse Beast X Mini Pro", SensorKind::Wlmouse30k)),
+        0xA870 | 0xA871 => Some(("WLmouse Beast X Pro", SensorKind::Wlmouse30k)),
+        0xA872 | 0xA873 => Some(("WLmouse Strider", SensorKind::Wlmouse30k)),
+        0xA874 | 0xA875 => Some(("WLmouse Ying", SensorKind::Wlmouse30k)),
+        0xA878 | 0xA879 => Some(("WLmouse Sword X", SensorKind::Wlmouse30k)),
+        0xA880 | 0xA881 => Some(("WLmouse Beast X Max", SensorKind::Wlmouse30k)),
+        0xA883 | 0xA884 => Some(("WLmouse Beast X 8K", SensorKind::Wlmouse26k)),
+        0xA885 | 0xA886 => Some(("WLmouse Beast X Mini", SensorKind::Wlmouse26k)),
+        0xA887 | 0xA888 => Some(("WLmouse Beast X 4K", SensorKind::Wlmouse26k)),
+        _ => None,
+    }
+}
+
+/// Maps unambiguous WLmouse 1-to-1 wired USB PIDs to their paired wireless receiver PID so wired
+/// charging and wireless usage share the exact same smoothing cache entry even when the dongle is
+/// unplugged. (`A864` Huan and `A859` Huan M share `A863` and are paired via `resolve_canonical_key`.)
+pub const fn wlmouse_canonical_pid(pid: u16) -> u16 {
+    match pid {
+        0xA857 => 0xA856,
+        0xA861 => 0xA860,
+        0xA867 => 0xA866,
+        0xA869 => 0xA868,
+        0xA871 => 0xA870,
+        0xA873 => 0xA872,
+        0xA875 => 0xA874,
+        0xA879 => 0xA878,
+        0xA881 => 0xA880,
+        0xA884 => 0xA883,
+        0xA886 => 0xA885,
+        0xA888 => 0xA887,
+        _ => pid,
+    }
+}
+
+/// Hardware maximum polling rate in Hz for WLmouse PIDs (from `gm.wlmouse.gg/Config/env-models.json`).
+pub const fn wlmouse_max_polling_hz(pid: u16, connection: ConnectionMode) -> u16 {
+    match pid {
+        // Universal 1K receiver is strictly capped at 1000 Hz.
+        0xA882 => 1000,
+        // Gen.1 Beast X 4K: 4K wireless, 1K wired.
+        0xA887 => 4000,
+        0xA888 => 1000,
+        // Wired 8K-capable models per official env-models.json (`PollingRateWired` up to 8000).
+        0xA857 | 0xA864 | 0xA859 | 0xA861 => 8000,
+        _ => match connection {
+            ConnectionMode::Wired => 1000,
+            ConnectionMode::Wireless => 8000,
+        },
+    }
+}
+
 /// User-defined device entry parsed from optional `custom_devices.txt` next to the executable.
-/// Format per line: `VID,PID,协议ID,显示名[,wired|wireless]` (plain text, zero serde/JSON).
+/// Format per line: `VID,PID,协议ID,显示名[,wired|wireless[,任务栏简称]]` (plain text, zero serde/JSON).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomDevice {
     pub vid: u16,
     pub pid: u16,
     pub name: String,
+    pub short_name: Option<String>,
     pub brand: Brand,
     pub connection: ConnectionMode,
     pub protocol: ProtocolKind,
@@ -1012,6 +1345,7 @@ impl CustomDevice {
 pub struct ResolvedDevice<'a> {
     pub spec: DeviceSpec,
     pub display_name: &'a str,
+    pub short_name: Option<&'a str>,
     pub is_custom: bool,
 }
 
@@ -1032,6 +1366,8 @@ fn parse_protocol_id(raw: &str) -> Option<ProtocolKind> {
         "compx17" | "compx" | "pulsar" | "atk" => Some(ProtocolKind::Compx17),
         "scyrox64" | "scyrox" => Some(ProtocolKind::Scyrox64),
         "nordic54" | "nrf54" => Some(ProtocolKind::Nordic54),
+        "wlmouse" | "wl" | "wlx" => Some(ProtocolKind::Wlmouse),
+        "wlmouse4k" | "wl4k" | "beast4k" => Some(ProtocolKind::Wlmouse4k),
         _ => None,
     }
 }
@@ -1041,10 +1377,12 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
         VID_PULSAR => Brand::Pulsar,
         VID_ATK => Brand::Atk,
         VID_SCYROX_V2 | VID_COMPX => Brand::Scyrox,
+        VID_WLMOUSE => Brand::Wlmouse,
         _ => match protocol {
             ProtocolKind::Scyrox64 => Brand::Scyrox,
             ProtocolKind::Nordic54 => Brand::Atk,
             ProtocolKind::Compx17 => Brand::Pulsar,
+            ProtocolKind::Wlmouse | ProtocolKind::Wlmouse4k => Brand::Wlmouse,
         },
     };
     let sensor = match protocol {
@@ -1052,13 +1390,24 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
             Brand::Pulsar => SensorKind::Pulsar3955,
             Brand::Atk => SensorKind::AtkUltra,
             Brand::Scyrox => SensorKind::Scyrox3955,
+            Brand::Wlmouse => SensorKind::Wlmouse30k,
         },
+        ProtocolKind::Wlmouse => SensorKind::Wlmouse30k,
+        ProtocolKind::Wlmouse4k => SensorKind::Wlmouse26k,
         ProtocolKind::Scyrox64 | ProtocolKind::Nordic54 => SensorKind::Native,
     };
     (brand, sensor)
 }
 
-/// Parses plain-text `custom_devices.txt` (`VID,PID,协议ID,显示名[,wired|wireless]`).
+fn clamp_short_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(5).collect())
+}
+
+/// Parses plain-text `custom_devices.txt` (`VID,PID,协议ID,显示名[,wired|wireless[,任务栏简称]]`).
 pub fn parse_custom_devices_str(content: &str) -> Vec<CustomDevice> {
     let mut out = Vec::new();
     let cleaned = content.strip_prefix('\u{FEFF}').unwrap_or(content);
@@ -1067,7 +1416,7 @@ pub fn parse_custom_devices_str(content: &str) -> Vec<CustomDevice> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let parts: Vec<&str> = line.splitn(5, ',').map(str::trim).collect();
+        let parts: Vec<&str> = line.splitn(6, ',').map(str::trim).collect();
         if parts.len() < 4 {
             continue;
         }
@@ -1091,6 +1440,7 @@ pub fn parse_custom_devices_str(content: &str) -> Vec<CustomDevice> {
                 .map(|s| s.connection)
                 .unwrap_or(ConnectionMode::Wireless),
         };
+        let short_name = parts.get(5).and_then(|s| clamp_short_label(s));
         let (brand, default_sensor) = match lookup_device(vid, pid) {
             Some(builtin) if builtin.protocol == protocol => {
                 (builtin.brand, builtin.default_sensor)
@@ -1102,6 +1452,7 @@ pub fn parse_custom_devices_str(content: &str) -> Vec<CustomDevice> {
             .find(|d: &&mut CustomDevice| d.vid == vid && d.pid == pid)
         {
             existing.name = name.to_string();
+            existing.short_name = short_name;
             existing.brand = brand;
             existing.connection = connection;
             existing.protocol = protocol;
@@ -1111,6 +1462,7 @@ pub fn parse_custom_devices_str(content: &str) -> Vec<CustomDevice> {
                 vid,
                 pid,
                 name: name.to_string(),
+                short_name,
                 brand,
                 connection,
                 protocol,
@@ -1145,14 +1497,171 @@ pub fn resolve_device<'a>(
         return Some(ResolvedDevice {
             spec: c.to_device_spec(),
             display_name: c.name.as_str(),
+            short_name: c.short_name.as_deref(),
             is_custom: true,
         });
     }
     lookup_device(vid, pid).map(|spec| ResolvedDevice {
         spec: *spec,
         display_name: spec.default_name,
+        short_name: None,
         is_custom: false,
     })
+}
+
+/// Compact `<= 5`-character label for the multi-device taskbar micro-capsule row 1.
+/// Prefers an explicit `custom_devices.txt` 6th-column short name when supplied.
+pub fn short_taskbar_name(display_name: &str, custom_short: Option<&str>) -> String {
+    if let Some(short) = custom_short.and_then(clamp_short_label) {
+        return short;
+    }
+    let lower = display_name.to_ascii_lowercase();
+    let known: Option<&'static str> = if lower.contains("tenz") {
+        Some("TenZ")
+    } else if lower.contains("x2h") {
+        Some("X2H")
+    } else if lower.contains("x2n") {
+        Some("X2N")
+    } else if lower.contains("x2f") {
+        Some("X2F")
+    } else if lower.contains("xlite") {
+        Some("Xlite")
+    } else if lower.contains("feinmann") {
+        Some("F01")
+    } else if lower.contains("zywoo") {
+        Some("ZywOo")
+    } else if lower.contains("susanto") {
+        Some("Susa2")
+    } else if lower.contains("la-2") {
+        Some("LA-2")
+    } else if lower.contains("fs-1") {
+        Some("FS-1")
+    } else if lower.contains("x2 crazylight 2") {
+        Some("X2CL2")
+    } else if lower.contains("x2 ") || lower.ends_with("x2") {
+        Some("X2")
+    } else if lower.contains("x3") {
+        Some("X3")
+    } else if lower.contains("v8s") {
+        Some("V8s")
+    } else if lower.contains("v6s") {
+        Some("V6s")
+    } else if lower.contains("v12m") {
+        Some("V12M")
+    } else if lower.contains("v12l") {
+        Some("V12L")
+    } else if lower.contains("scyrox") && lower.contains("v8") {
+        Some("V8")
+    } else if lower.contains("scyrox") && lower.contains("v6") {
+        Some("V6")
+    } else if lower.contains("f1 v3") || lower.contains("f1v3") {
+        Some("F1V3")
+    } else if lower.contains("f1") && (lower.contains("2.0") || lower.contains("v2")) {
+        Some("F1V2")
+    } else if lower.contains("atk f1") {
+        Some("F1")
+    } else if lower.contains("atk a9") {
+        Some("A9")
+    } else if lower.contains("atk zero") {
+        Some("Zero")
+    } else if lower.contains("beast x v2") {
+        Some("BXv2")
+    } else if lower.contains("mini pro") {
+        Some("BMPro")
+    } else if lower.contains("beast") && lower.contains("mini") {
+        Some("BMini")
+    } else if lower.contains("beast x pro") {
+        Some("BXPro")
+    } else if lower.contains("beast") && lower.contains("max") {
+        Some("BXMax")
+    } else if lower.contains("beast x 4k") {
+        Some("BX4K")
+    } else if lower.contains("beast g") {
+        Some("BstG")
+    } else if lower.contains("miao") {
+        Some("Miao")
+    } else if lower.contains("beast") {
+        Some("Beast")
+    } else if lower.contains("sword") {
+        Some("Sword")
+    } else if lower.contains("strider") {
+        Some("Strid")
+    } else if lower.contains("ying") {
+        Some("Ying")
+    } else if lower.contains("huan m") {
+        Some("HuanM")
+    } else if lower.contains("huan") {
+        Some("Huan")
+    } else if lower.contains("wlmouse 1k") {
+        Some("WL1K")
+    } else if lower.contains("pulsar") {
+        Some("Pulsa")
+    } else if lower.contains("scyrox") {
+        Some("Scyrx")
+    } else if lower.contains("wlmouse") {
+        Some("WL")
+    } else {
+        None
+    };
+    if let Some(s) = known {
+        return s.to_string();
+    }
+    let stripped = display_name
+        .trim()
+        .strip_prefix("Pulsar ")
+        .or_else(|| display_name.trim().strip_prefix("Scyrox "))
+        .or_else(|| display_name.trim().strip_prefix("ATK "))
+        .or_else(|| display_name.trim().strip_prefix("WLmouse "))
+        .unwrap_or(display_name.trim());
+    let compact: String = stripped
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+        .take(5)
+        .collect();
+    if compact.is_empty() {
+        "Mouse".to_string()
+    } else {
+        compact
+    }
+}
+
+/// Concise 2-character ASCII tag used on multi-device tray icons to tell mice apart at 16x16.
+pub fn tray_device_tag(display_name: &str, custom_short: Option<&str>) -> [char; 2] {
+    let short = short_taskbar_name(display_name, custom_short);
+    match short.as_str() {
+        "TenZ2" => ['T', '2'],
+        "TenZ" => ['T', 'Z'],
+        "X2H" => ['X', 'H'],
+        "X2N" => ['X', 'N'],
+        "X2F" => ['X', 'F'],
+        "X2CL2" => ['X', '2'],
+        "Xlite" => ['X', 'L'],
+        "F1V2" => ['F', '2'],
+        "F1V3" => ['F', '3'],
+        "BXv2" => ['B', '2'],
+        "BMPro" => ['B', 'P'],
+        "BMini" => ['B', 'M'],
+        "BXPro" => ['X', 'P'],
+        "BXMax" => ['B', 'X'],
+        "BX4K" => ['B', '4'],
+        "Beast" => ['B', 'X'],
+        "BstG" => ['B', 'G'],
+        "Miao" => ['M', 'I'],
+        "Sword" => ['S', 'W'],
+        "Strid" => ['S', 'T'],
+        "Ying" => ['Y', 'I'],
+        "HuanM" => ['H', 'M'],
+        "Huan" => ['H', 'U'],
+        _ => {
+            let mut chars = short
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_uppercase());
+            let c0 = chars.next().unwrap_or('M');
+            let c1 = chars.next().unwrap_or(' ');
+            [c0, c1]
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1230,6 +1739,30 @@ mod tests {
             Some(("ATK F1 Ultimate 2.0", SensorKind::AtkUltra))
         );
 
+        // 6. WLmouse family (mainstream Feature 0 + Gen.1 4K read-only)
+        assert_eq!(
+            lookup_device(0x36A7, 0xA883).unwrap().protocol,
+            ProtocolKind::Wlmouse
+        );
+        assert_eq!(
+            lookup_device(0x36A7, 0xA856).unwrap().default_sensor,
+            SensorKind::Wlmouse50k
+        );
+        assert_eq!(
+            lookup_device(0x36A7, 0xA859).unwrap().default_name,
+            "WLmouse Huan M"
+        );
+        assert_eq!(
+            lookup_device(0x36A7, 0xA887).unwrap().protocol,
+            ProtocolKind::Wlmouse4k
+        );
+        assert_eq!(
+            wlmouse_max_polling_hz(0xA882, ConnectionMode::Wireless),
+            1000
+        );
+        assert_eq!(wlmouse_max_polling_hz(0xA857, ConnectionMode::Wired), 8000);
+        assert_eq!(wlmouse_max_polling_hz(0xA884, ConnectionMode::Wired), 1000);
+
         // Ordinary generic USB devices are ignored
         assert!(lookup_device(0x046D, 0xC077).is_none());
     }
@@ -1240,29 +1773,44 @@ mod tests {
             0x3710,0x5599,compx17,Pulsar New Gen\n\
             395A,0099,scyrox64,Scyrox Future,wired\n\
             373B,1999,nordic54,ATK Future 54\n\
-            3710,5504,compx17,My TenZ 2.0\n\
+            3710,5504,compx17,My TenZ 2.0,wireless,TZ2\n\
+            36A7,A883,wlmouse,WLmouse Beast X 8K,wireless,Beast\n\
+            36A7,A887,wlmouse4k,WLmouse Beast X 4K,wireless,BX4K\n\
             invalid,line\n";
         let list = parse_custom_devices_str(cfg);
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 6);
         assert_eq!(list[0].vid, 0x3710);
         assert_eq!(list[0].pid, 0x5599);
         assert_eq!(list[0].protocol, ProtocolKind::Compx17);
         assert_eq!(list[0].connection, ConnectionMode::Wireless);
         assert_eq!(list[0].name, "Pulsar New Gen");
+        assert_eq!(list[0].short_name, None);
 
         assert_eq!(list[1].protocol, ProtocolKind::Scyrox64);
         assert_eq!(list[1].connection, ConnectionMode::Wired);
         assert_eq!(list[2].protocol, ProtocolKind::Nordic54);
+        assert_eq!(list[4].protocol, ProtocolKind::Wlmouse);
+        assert_eq!(list[4].short_name.as_deref(), Some("Beast"));
+        assert_eq!(list[5].protocol, ProtocolKind::Wlmouse4k);
+        assert_eq!(list[5].short_name.as_deref(), Some("BX4K"));
 
-        // Custom entry overrides built-in display name for 3710:5504
+        // Custom entry overrides built-in display name & short label for 3710:5504
         let r = resolve_device(0x3710, 0x5504, &list).unwrap();
         assert!(r.is_custom);
         assert_eq!(r.display_name, "My TenZ 2.0");
+        assert_eq!(r.short_name, Some("TZ2"));
         assert_eq!(r.spec.protocol, ProtocolKind::Compx17);
+        assert_eq!(short_taskbar_name(r.display_name, r.short_name), "TZ2");
 
         // Built-in device not in custom list still resolves from static table
         let r2 = resolve_device(0x395A, 0x000D, &list).unwrap();
         assert!(!r2.is_custom);
         assert_eq!(r2.display_name, "Scyrox V8s");
+        assert_eq!(
+            short_taskbar_name("Pulsar TenZ 2.0 Mini Misty Blue", None),
+            "TenZ"
+        );
+        assert_eq!(short_taskbar_name("WLmouse Beast X V2", None), "BXv2");
+        assert_eq!(short_taskbar_name("WLmouse Ying", None), "Ying");
     }
 }

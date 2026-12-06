@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::registry::{
     Brand, ConnectionMode, ProtocolKind, VID_ATK, VID_COMPX, VID_PULSAR, VID_SCYROX_V2,
+    VID_WLMOUSE, wlmouse_canonical_pid,
 };
 
 /// Disconnect / gap threshold after which cached baseline resets (30 minutes).
@@ -56,7 +57,12 @@ pub fn make_device_key(addr: Option<[u8; 3]>, vid: u16, pid: u16) -> String {
     {
         return format!("addr_{a0:02x}{a1:02x}{a2:02x}");
     }
-    format!("{vid:04x}_{pid:04x}")
+    let canonical_pid = if vid == VID_WLMOUSE {
+        wlmouse_canonical_pid(pid)
+    } else {
+        pid
+    };
+    format!("{vid:04x}_{canonical_pid:04x}")
 }
 
 fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
@@ -74,6 +80,15 @@ fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
             }
             Brand::Scyrox => lower.contains("scyrox"),
             Brand::Atk => lower.contains("atk") || lower.contains("vxe") || lower.contains("vgn"),
+            Brand::Wlmouse => {
+                lower.contains("wlmouse")
+                    || lower.contains("beast")
+                    || lower.contains("huan")
+                    || lower.contains("ying")
+                    || lower.contains("sword")
+                    || lower.contains("strider")
+                    || lower.contains("miao")
+            }
         };
         if hit {
             return true;
@@ -87,6 +102,7 @@ fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
                 || k.starts_with(&format!("{VID_COMPX:04x}_"))
         }
         Brand::Atk => k.starts_with(&format!("{VID_ATK:04x}_")),
+        Brand::Wlmouse => k.starts_with(&format!("{VID_WLMOUSE:04x}_")),
     }
 }
 
@@ -202,7 +218,10 @@ pub fn resolve_target_percent(
             }
             voltage_percent.or(raw_percent)
         }
-        ProtocolKind::Scyrox64 | ProtocolKind::Nordic54 => raw_percent,
+        ProtocolKind::Scyrox64
+        | ProtocolKind::Nordic54
+        | ProtocolKind::Wlmouse
+        | ProtocolKind::Wlmouse4k => raw_percent,
     }
 }
 

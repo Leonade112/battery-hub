@@ -38,12 +38,46 @@ pub const fn normalize_poll_interval_mins(mins: u32) -> u32 {
     }
 }
 
+/// Taskbar dual-row widget size tier chosen by the user (`widget_size=compact|standard|large`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WidgetSize {
+    /// Space-saving dual-row micro-capsule (~46 logical px per device).
+    Compact,
+    /// Balanced default dual-row capsule (~60 logical px per device).
+    #[default]
+    Standard,
+    /// Prominent, roomy dual-row capsule (~74 logical px per device) with 2px progress bar.
+    Large,
+}
+
+impl WidgetSize {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" | "small" | "sm" => Some(Self::Compact),
+            "standard" | "normal" | "medium" | "default" => Some(Self::Standard),
+            "large" | "big" | "lg" => Some(Self::Large),
+            _ => None,
+        }
+    }
+}
+
 /// Persisted user settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppSettings {
     pub display_mode: DisplayMode,
+    pub widget_size: WidgetSize,
     pub poll_interval_mins: u32,
     pub language: Lang,
+    /// Whether sleeping / disconnected-mouse receivers stay visible in taskbar widget & multi-tray.
+    pub show_sleeping_in_taskbar: bool,
 }
 
 impl Default for AppSettings {
@@ -56,8 +90,10 @@ impl AppSettings {
     pub const fn default_with_lang(language: Lang) -> Self {
         Self {
             display_mode: DisplayMode::TaskbarWidget,
+            widget_size: WidgetSize::Standard,
             poll_interval_mins: DEFAULT_POLL_INTERVAL_MINS,
             language,
+            show_sleeping_in_taskbar: true,
         }
     }
 
@@ -92,6 +128,10 @@ impl AppSettings {
                     }
                     _ => {}
                 }
+            } else if key.eq_ignore_ascii_case("widget_size")
+                && let Some(sz) = WidgetSize::parse(v)
+            {
+                settings.widget_size = sz;
             } else if key.eq_ignore_ascii_case("poll_interval_mins")
                 && let Ok(mins) = v.trim().parse::<u32>()
             {
@@ -100,6 +140,14 @@ impl AppSettings {
                 && let Some(lang) = Lang::parse(v)
             {
                 settings.language = lang;
+            } else if key.eq_ignore_ascii_case("show_sleeping_in_taskbar")
+                || key.eq_ignore_ascii_case("show_sleeping")
+            {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => settings.show_sleeping_in_taskbar = true,
+                    "0" | "false" | "no" | "off" => settings.show_sleeping_in_taskbar = false,
+                    _ => {}
+                }
             }
         }
         settings
@@ -110,10 +158,12 @@ impl AppSettings {
             DisplayMode::TaskbarWidget => "widget",
             DisplayMode::TrayIconOnly => "tray",
         };
+        let sz = self.widget_size.code();
         let mins = normalize_poll_interval_mins(self.poll_interval_mins);
         let lang = self.language.code();
+        let show_sleep = u8::from(self.show_sleeping_in_taskbar);
         format!(
-            "# battery_hub settings (display_mode=widget|tray, poll_interval_mins=5|10|15, language=zh|en)\ndisplay_mode={mode}\npoll_interval_mins={mins}\nlanguage={lang}\n"
+            "# battery_hub settings (display_mode=widget|tray, widget_size=compact|standard|large, poll_interval_mins=5|10|15, language=zh|en, show_sleeping_in_taskbar=1|0)\ndisplay_mode={mode}\nwidget_size={sz}\npoll_interval_mins={mins}\nlanguage={lang}\nshow_sleeping_in_taskbar={show_sleep}\n"
         )
     }
 
@@ -248,37 +298,45 @@ mod tests {
     fn parses_and_serializes_display_mode_poll_interval_and_language() {
         let def = AppSettings::parse_str("");
         assert_eq!(def.display_mode, DisplayMode::TaskbarWidget);
+        assert_eq!(def.widget_size, WidgetSize::Standard);
         assert_eq!(def.poll_interval_mins, 10);
         assert_eq!(def.language, Lang::Zh);
+        assert!(def.show_sleeping_in_taskbar);
         assert_eq!(def.poll_interval_ms(), 600_000);
 
         // Falls back to supplied system-detected default when `language=` is absent
         let def_en = AppSettings::parse_str_with_default("display_mode=widget\n", Lang::En);
         assert_eq!(def_en.language, Lang::En);
+        assert_eq!(def_en.widget_size, WidgetSize::Standard);
+        assert!(def_en.show_sleeping_in_taskbar);
 
         let custom = AppSettings {
             display_mode: DisplayMode::TrayIconOnly,
+            widget_size: WidgetSize::Large,
             poll_interval_mins: 5,
             language: Lang::En,
+            show_sleeping_in_taskbar: false,
         };
         let s = custom.serialize();
         let roundtrip = AppSettings::parse_str(&s);
         assert_eq!(roundtrip, custom);
         assert_eq!(roundtrip.poll_interval_ms(), 300_000);
 
-        let raw =
-            "\u{FEFF}# comment\n\ndisplay_mode = TRAY\npoll_interval_mins = 15\nlanguage = EN-US\n";
+        let raw = "\u{FEFF}# comment\n\ndisplay_mode = TRAY\nwidget_size = compact\npoll_interval_mins = 15\nlanguage = EN-US\nshow_sleeping_in_taskbar = false\n";
         let p = AppSettings::parse_str(raw);
         assert_eq!(p.display_mode, DisplayMode::TrayIconOnly);
+        assert_eq!(p.widget_size, WidgetSize::Compact);
         assert_eq!(p.poll_interval_mins, 15);
         assert_eq!(p.language, Lang::En);
+        assert!(!p.show_sleeping_in_taskbar);
         assert_eq!(p.poll_interval_ms(), 900_000);
 
-        // Unsupported poll interval / language safely falls back
+        // Unsupported poll interval / language / widget_size safely falls back
         let bad = AppSettings::parse_str_with_default(
-            "poll_interval_mins=99\nlanguage=unknown\n",
+            "widget_size=huge\npoll_interval_mins=99\nlanguage=unknown\n",
             Lang::En,
         );
+        assert_eq!(bad.widget_size, WidgetSize::Standard);
         assert_eq!(bad.poll_interval_mins, 10);
         assert_eq!(bad.language, Lang::En);
 

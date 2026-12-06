@@ -332,7 +332,6 @@ impl HidHandle {
     }
 
     /// Opens a HID collection with zero access (`0`), sufficient for Feature report queries.
-    #[allow(dead_code)]
     pub fn open_feature_only(coll: &HidCollection) -> Result<Self, HidError> {
         let handle = open_raw(&coll.path, 0, false)?;
         Ok(Self {
@@ -342,6 +341,17 @@ impl HidHandle {
             output_len: usize::from(coll.output_len),
             feature_len: usize::from(coll.feature_len),
         })
+    }
+
+    /// Opens a HID collection for Feature report I/O (`open_rw` first with shared read/write,
+    /// falling back to zero-access `open_feature_only` if exclusive mouse filters reject RW).
+    pub fn open_feature(coll: &HidCollection) -> Result<Self, HidError> {
+        Self::open_rw(coll).or_else(|_| Self::open_feature_only(coll))
+    }
+
+    /// Returns the collection's Feature report length in bytes (including leading Report ID).
+    pub fn feature_len(&self) -> usize {
+        self.feature_len
     }
 
     /// Discards any stale queued input reports on this handle.
@@ -468,7 +478,6 @@ impl HidHandle {
     }
 
     /// Sends a HID Feature report (`data[0]` = Report ID).
-    #[allow(dead_code)]
     pub fn set_feature(&self, data: &[u8]) -> Result<(), HidError> {
         if self.feature_len == 0 || data.is_empty() {
             return Err(HidError::InvalidReportLength);
@@ -487,7 +496,6 @@ impl HidHandle {
     }
 
     /// Reads a HID Feature report (`out[0]` = Report ID).
-    #[allow(dead_code)]
     pub fn get_feature(&self, report_id: u8) -> Result<Vec<u8>, HidError> {
         if self.feature_len == 0 {
             return Err(HidError::InvalidReportLength);

@@ -30,14 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE, DEV_BROADCAST_DEVICEINTERFACE_W,
     DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HDEVNOTIFY,
-    HICON, KillTimer, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterDeviceNotificationW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    UnregisterDeviceNotification, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE,
-    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPED,
+    HICON, KillTimer, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterDeviceNotificationW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterDeviceNotification,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, GUID, PCWSTR, w};
 
@@ -47,32 +46,38 @@ use crate::battery_state::{
 };
 use crate::console;
 use crate::flyout::{
-    FlyoutCard, WM_FLYOUT_CLOSED, WM_FLYOUT_REFRESH, WM_FLYOUT_TOGGLE_LANG, WM_FLYOUT_WRITE,
-    WriteErrKind, apply_card_write_result, close_flyout, format_local_hhmm, open_flyout,
-    should_suppress_reopen, take_pending_write, update_flyout, update_flyout_language,
+    FlyoutCard, FlyoutPrefs, FlyoutView, PrefAction, WM_FLYOUT_CLOSED, WM_FLYOUT_PREF_CHANGE,
+    WM_FLYOUT_REFRESH, WM_FLYOUT_TOGGLE_LANG, WM_FLYOUT_WRITE, WriteErrKind,
+    apply_card_write_result, close_flyout, format_local_hhmm, open_flyout,
+    reanchor_and_focus_flyout, set_flyout_mode_switch_guard, should_suppress_reopen,
+    switch_flyout_view, take_pending_prefs, take_pending_write, update_flyout,
+    update_flyout_language, update_flyout_live, update_flyout_prefs,
 };
-use crate::hid::enumerate_hid;
+use crate::hid::{HidCollection, enumerate_hid};
 use crate::i18n::{self, Lang};
 use crate::icon::{
-    IconRenderResult, IconVisualState, enable_per_monitor_dpi_v2, is_taskbar_light_theme,
-    query_tray_icon_size, render_tray_icon_checked,
+    IconRenderResult, IconVisualState, TrayDeviceBadge, brand_accent_color,
+    enable_per_monitor_dpi_v2, is_taskbar_light_theme, query_tray_icon_size,
+    render_tray_icon_with_badge,
 };
 use crate::protocol::{
-    DriverInfo, ProtocolError, WriteCaps, WriteParam, collection_matches, read_battery,
-    read_driver_info, write_capabilities, write_param_and_readback,
+    BatteryInfo, DriverInfo, ProtocolError, WriteCaps, WriteParam, collection_matches,
+    collection_priority, read_battery, read_driver_info, write_capabilities,
+    write_param_and_readback,
 };
 use crate::registry::{
-    Brand, ConnectionMode, CustomDevice, ProtocolKind, load_custom_devices_next_to_exe,
-    resolve_device,
+    Brand, ConnectionMode, CustomDevice, DeviceSpec, ProtocolKind, load_custom_devices_next_to_exe,
+    resolve_device, short_taskbar_name, tray_device_tag,
 };
 use crate::settings::{
-    AppSettings, DisplayMode, default_settings_path, is_autostart_enabled,
+    AppSettings, DisplayMode, WidgetSize, default_settings_path, is_autostart_enabled,
     normalize_poll_interval_mins, set_autostart_enabled,
 };
 use crate::widget::{
     TaskbarWidget, WM_WIDGET_CLICK, WM_WIDGET_CONTEXTMENU, WM_WIDGET_HOVER, WM_WIDGET_LAYOUT,
     WidgetDiag,
 };
+use crate::widget_render::WidgetSlot;
 
 /// Idle threshold above which background polls are skipped: 3 minutes (180,000 ms).
 pub const IDLE_SKIP_MS: u64 = 3 * 60 * 1000;
@@ -81,38 +86,57 @@ pub const DEVICE_DEBOUNCE_MS: u32 = 800;
 /// Lightweight taskbar geometry check interval (2s; zero HID/GDI work when TrayNotifyWnd hasn't moved).
 const LAYOUT_CHECK_MS: u32 = 2000;
 
-const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_FLYOUT_WRITE_DONE: u32 = WM_APP + 11;
+const WM_ASYNC_PROBE_DONE: u32 = WM_APP + 12;
+/// Independent callback message range for up to `MAX_TRAY_SLOTS` multi-device tray icons.
+const MAX_TRAY_SLOTS: usize = 8;
+const WM_TRAY_ICON_BASE: u32 = WM_APP + 20;
 const TIMER_POLL_ID: usize = 1;
 const TIMER_DEBOUNCE_ID: usize = 2;
 const TIMER_LAYOUT_ID: usize = 3;
 const IDM_REFRESH: usize = 1001;
-const IDM_EXIT: usize = 1002;
-const IDM_MODE_WIDGET: usize = 1003;
-const IDM_MODE_TRAY: usize = 1004;
-const IDM_POLL_5: usize = 1005;
-const IDM_POLL_10: usize = 1006;
-const IDM_POLL_15: usize = 1007;
-const IDM_AUTOSTART: usize = 1008;
-const IDM_LANG_ZH: usize = 1009;
-const IDM_LANG_EN: usize = 1010;
-const FALLBACK_ICON_UID: u32 = 1;
+const IDM_PREFERENCES: usize = 1002;
+const IDM_EXIT: usize = 1003;
+const FALLBACK_ICON_UID_BASE: u32 = 1;
 
 /// Standard Windows `GUID_DEVINTERFACE_HID` (`{4D1E55B2-F16F-11CF-88CB-001111000030}`).
 const GUID_DEVINTERFACE_HID: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
 
-/// Fixed `NIF_GUID` for Windows 11 tray settings persistence (distinct for Debug vs Release so
-/// `target\debug` and `target\release` binaries never collide in Win11's path-bound GUID table).
+/// Deterministic fixed `NIF_GUID` table for up to 8 simultaneous tray icon slots (distinct for
+/// Debug vs Release so `target\debug` and `target\release` never collide; slot 0 preserves the
+/// original GUID so existing Win11 pinned tray settings stay intact).
 #[cfg(not(debug_assertions))]
-const TRAY_ICON_GUID: GUID = GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d2);
+const TRAY_ICON_GUIDS: [GUID; MAX_TRAY_SLOTS] = [
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d2),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d4),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d6),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d8),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4da),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4dc),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4de),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4e0),
+];
 #[cfg(debug_assertions)]
-const TRAY_ICON_GUID: GUID = GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d3);
+const TRAY_ICON_GUIDS: [GUID; MAX_TRAY_SLOTS] = [
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d3),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d5),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d7),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4d9),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4db),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4dd),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4df),
+    GUID::from_u128(0x7c4b9e21_8d3a_4f5e_9a12_6b0e3f81c4e1),
+];
 
 /// Logical wireless mouse state tracked in tray memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackedDevice {
     pub key: String,
+    /// Exact Windows HID collection path of the winning active endpoint (1-to-1 write routing).
+    pub hid_path: Option<String>,
+    pub vid_pid: (u16, u16),
     pub name: String,
+    pub custom_short_name: Option<String>,
     pub is_custom_name: bool,
     pub percent: Option<u8>,
     pub voltage_mv: Option<u16>,
@@ -153,12 +177,84 @@ pub fn shorten_tooltip_name(name: &str, is_custom: bool) -> String {
     if let Some(rest) = trimmed.strip_prefix("Pulsar ") {
         return rest.to_string();
     }
+    if let Some(rest) = trimmed.strip_prefix("WLmouse ") {
+        return rest.to_string();
+    }
     trimmed.to_string()
+}
+
+/// Converts a single `TrackedDevice` into its `IconVisualState`.
+pub const fn device_visual_state(d: &TrackedDevice) -> IconVisualState {
+    IconVisualState {
+        percent: d.percent,
+        charging: d.online && d.charging,
+        sleeping: d.sleeping || !d.online,
+    }
+}
+
+/// Selects the ordered slice of mice to render in the taskbar widget / multi-tray slots.
+/// When `show_sleeping` is `false`, hides sleeping devices (active mice only).
+/// Always sorts strictly by stable device key (`a.key.cmp(&b.key)`) so mice NEVER jump left/right
+/// on the taskbar when one enters or exits sleep (click-to-focus ordering happens only in Flyout).
+pub fn select_displayed_devices(
+    devices: &[TrackedDevice],
+    show_sleeping: bool,
+) -> Vec<&TrackedDevice> {
+    let mut list: Vec<&TrackedDevice> = devices
+        .iter()
+        .filter(|d| show_sleeping || d.online)
+        .collect();
+    list.sort_by(|a, b| a.key.cmp(&b.key));
+    list
+}
+
+/// Formats a detailed single-device tooltip (for hovering an individual taskbar slot or tray icon).
+pub fn format_single_device_tooltip(d: &TrackedDevice, lang: Lang) -> String {
+    let tr = i18n::strings(lang);
+    let conn = d.connection.label(lang);
+    let text = match (d.percent, d.online, d.charging) {
+        (Some(p), true, true) => format!("{} : {p}% ({}, {conn})", d.name, tr.tooltip_charging),
+        (Some(p), true, false) => format!("{} : {p}% ({conn})", d.name),
+        (Some(p), false, _) => format!("{} : {p}% ({})", d.name, tr.tooltip_sleep),
+        (None, false, _) => format!("{} : {}", d.name, tr.tooltip_sleep),
+        (None, true, _) => format!("{} : -- ({conn})", d.name),
+    };
+    truncate_utf16(&text, 127)
+}
+
+/// Builds the ordered `WidgetSlot` list for the taskbar layered widget.
+pub fn build_widget_slots(
+    devices: &[TrackedDevice],
+    show_sleeping: bool,
+    lang: Lang,
+) -> Vec<WidgetSlot> {
+    let displayed = select_displayed_devices(devices, show_sleeping);
+    let multi = displayed.len() >= 2;
+    let combined_tip = if multi {
+        String::new()
+    } else {
+        format_tooltip(devices, lang)
+    };
+    displayed
+        .into_iter()
+        .take(MAX_TRAY_SLOTS)
+        .map(|d| WidgetSlot {
+            device_key: d.key.clone(),
+            short_name: short_taskbar_name(&d.name, d.custom_short_name.as_deref()),
+            visual: device_visual_state(d),
+            tooltip: if multi {
+                format_single_device_tooltip(d, lang)
+            } else {
+                combined_tip.clone()
+            },
+        })
+        .collect()
 }
 
 /// Selects the primary mouse index to display in the 1-slot taskbar icon:
 /// prefers online (awake) mice over sleeping mice; among equals, prefers lowest battery %
 /// (non-charging before charging on equal %).
+#[cfg(test)]
 pub fn pick_primary_device(devices: &[TrackedDevice]) -> Option<usize> {
     if devices.is_empty() {
         return None;
@@ -178,6 +274,7 @@ pub fn pick_primary_device(devices: &[TrackedDevice]) -> Option<usize> {
 }
 
 /// Maps tracked devices to the 1-slot tray icon visual state.
+#[cfg(test)]
 pub fn primary_visual_state(devices: &[TrackedDevice]) -> IconVisualState {
     let Some(idx) = pick_primary_device(devices) else {
         return IconVisualState {
@@ -204,13 +301,26 @@ pub fn merge_tracked_device(list: &mut Vec<TrackedDevice>, incoming: TrackedDevi
         if replace {
             let keep_custom = existing.is_custom_name && !incoming.is_custom_name;
             let prev_name = existing.name.clone();
+            let prev_short = existing.custom_short_name.clone();
             *existing = incoming;
             if keep_custom {
                 existing.name = prev_name;
                 existing.is_custom_name = true;
             }
-        } else if incoming.online && incoming.charging {
-            existing.charging = true;
+            if existing.custom_short_name.is_none() {
+                existing.custom_short_name = prev_short;
+            }
+        } else {
+            if incoming.online && incoming.charging {
+                existing.charging = true;
+            }
+            if existing.hid_path.is_none() && incoming.hid_path.is_some() {
+                existing.hid_path = incoming.hid_path;
+                existing.vid_pid = incoming.vid_pid;
+            }
+            if existing.custom_short_name.is_none() && incoming.custom_short_name.is_some() {
+                existing.custom_short_name = incoming.custom_short_name;
+            }
         }
     } else {
         list.push(incoming);
@@ -293,6 +403,155 @@ struct AsyncWriteResult {
     result: Result<(DriverInfo, WriteCaps), WriteErrKind>,
 }
 
+struct RawPolledEndpoint {
+    vid: u16,
+    pid: u16,
+    hid_path: String,
+    spec: DeviceSpec,
+    resolved_name: String,
+    custom_short: Option<String>,
+    is_custom: bool,
+    battery: Result<BatteryInfo, ProtocolError>,
+    driver: Option<(DriverInfo, WriteCaps)>,
+}
+
+struct AsyncProbeResult {
+    probe_gen: u64,
+    flyout_gen: u64,
+    force_reset_flyout: bool,
+    raw_reads: Vec<RawPolledEndpoint>,
+}
+
+/// Checks whether a delayed `WM_FLYOUT_CLOSED` notification matches the currently open Flyout
+/// window (preventing a closing Flyout A from clearing a freshly opened Flyout B).
+fn should_clear_flyout_on_closed(active_hwnd: Option<HWND>, closed_raw: isize) -> bool {
+    active_hwnd.is_some_and(|fh| fh.0 as isize == closed_raw)
+}
+
+/// Selects the exact HID collection for a hardware write:
+/// 1. Exact `hid_path` match (disambiguates multiple mice sharing identical `(VID, PID)`).
+/// 2. Exact `(vid, pid, connection)` fallback (handles USB re-enumeration after polling rate change).
+/// 3. Historical `vid_pids` / `make_device_key` fallback.
+fn select_write_collection<'a>(
+    colls: &'a [HidCollection],
+    custom_devices: &[CustomDevice],
+    device_key: &str,
+    hid_path: Option<&str>,
+    vid_pid: (u16, u16),
+    dev_conn: ConnectionMode,
+    vid_pids: &[(u16, u16)],
+) -> Option<(&'a HidCollection, DeviceSpec)> {
+    // 1. Exact 1-to-1 physical HID path match first.
+    if let Some(target_path) = hid_path {
+        for coll in colls {
+            if coll.path.eq_ignore_ascii_case(target_path)
+                && let Some(resolved) = resolve_device(coll.vid, coll.pid, custom_devices)
+                && collection_matches(coll, &resolved.spec)
+            {
+                return Some((coll, resolved.spec));
+            }
+        }
+    }
+
+    // 2. Exact `(vid, pid, connection)` match.
+    if vid_pid != (0, 0) {
+        for coll in colls {
+            if coll.vid == vid_pid.0
+                && coll.pid == vid_pid.1
+                && let Some(resolved) = resolve_device(coll.vid, coll.pid, custom_devices)
+                && collection_matches(coll, &resolved.spec)
+                && resolved.spec.connection == dev_conn
+            {
+                return Some((coll, resolved.spec));
+            }
+        }
+    }
+
+    // 3. Fallback via remembered session `(vid, pid)` pairs or canonical key.
+    for coll in colls {
+        let Some(resolved) = resolve_device(coll.vid, coll.pid, custom_devices) else {
+            continue;
+        };
+        if !collection_matches(coll, &resolved.spec) {
+            continue;
+        }
+        let key_match = vid_pids.contains(&(coll.vid, coll.pid))
+            || make_device_key(None, coll.vid, coll.pid) == device_key;
+        if key_match && resolved.spec.connection == dev_conn {
+            return Some((coll, resolved.spec));
+        }
+    }
+    None
+}
+
+/// Polls all connected whitelisted/custom HID endpoints off-thread or synchronously.
+/// Strictly runs only non-waking `read_battery()` on every endpoint; invokes `read_driver_info()`
+/// ONLY when `fetch_drivers_for_online == true` AND the mouse already reported `online == true`.
+fn poll_endpoints_blocking(
+    custom_devices: &[CustomDevice],
+    fetch_drivers_for_online: bool,
+) -> Vec<RawPolledEndpoint> {
+    let mut colls = enumerate_hid();
+    colls.sort_by_key(|c| {
+        resolve_device(c.vid, c.pid, custom_devices)
+            .map(|r| collection_priority(c, &r.spec))
+            .unwrap_or(1)
+    });
+    let mut seen_instances: Vec<String> = Vec::new();
+    let mut raw_reads = Vec::new();
+
+    for coll in &colls {
+        let Some((spec, resolved_name, custom_short, is_custom)) =
+            resolve_device(coll.vid, coll.pid, custom_devices).map(|r| {
+                (
+                    r.spec,
+                    r.display_name.to_string(),
+                    r.short_name.map(str::to_string),
+                    r.is_custom,
+                )
+            })
+        else {
+            continue;
+        };
+        if !collection_matches(coll, &spec) {
+            continue;
+        }
+        let instance_key = format!(
+            "{:04x}:{:04x}:{}",
+            coll.vid,
+            coll.pid,
+            coll.instance_prefix().to_ascii_lowercase()
+        );
+        if seen_instances.iter().any(|k| k == &instance_key) {
+            continue;
+        }
+        seen_instances.push(instance_key);
+
+        let battery = read_battery(coll, &spec);
+        let driver = if fetch_drivers_for_online && matches!(battery, Ok(ref b) if b.online) {
+            read_driver_info(coll, &spec).ok().map(|info| {
+                let caps = write_capabilities(&spec, &info);
+                (info, caps)
+            })
+        } else {
+            None
+        };
+
+        raw_reads.push(RawPolledEndpoint {
+            vid: coll.vid,
+            pid: coll.pid,
+            hid_path: coll.path.clone(),
+            spec,
+            resolved_name,
+            custom_short,
+            is_custom,
+            battery,
+            driver,
+        });
+    }
+    raw_reads
+}
+
 fn classify_write_error(err: &ProtocolError) -> WriteErrKind {
     match err {
         ProtocolError::WriteFailed {
@@ -309,32 +568,32 @@ fn classify_write_error(err: &ProtocolError) -> WriteErrKind {
 
 /// Runs completely off the UI thread inside a one-shot ephemeral worker thread, returning
 /// fresh hardware readback (`DriverInfo`, `WriteCaps`) without disturbing battery cache state.
+#[allow(clippy::too_many_arguments)]
 fn execute_write_worker(
     device_key: &str,
+    hid_path: Option<&str>,
+    vid_pid: (u16, u16),
     dev_conn: ConnectionMode,
     param: WriteParam,
     driver_hint: Option<DriverInfo>,
     vid_pids: &[(u16, u16)],
     custom_devices: &[CustomDevice],
 ) -> Result<(DriverInfo, WriteCaps), WriteErrKind> {
-    let colls = enumerate_hid();
-    let mut matched: Option<(&crate::hid::HidCollection, crate::registry::DeviceSpec)> = None;
-    for coll in &colls {
-        let Some(resolved) = resolve_device(coll.vid, coll.pid, custom_devices) else {
-            continue;
-        };
-        if !collection_matches(coll, &resolved.spec) {
-            continue;
-        }
-        let key_match = vid_pids.contains(&(coll.vid, coll.pid))
-            || make_device_key(None, coll.vid, coll.pid) == device_key;
-        if key_match && resolved.spec.connection == dev_conn {
-            matched = Some((coll, resolved.spec));
-            break;
-        }
-    }
-
-    let Some((coll, spec)) = matched else {
+    let mut colls = enumerate_hid();
+    colls.sort_by_key(|c| {
+        resolve_device(c.vid, c.pid, custom_devices)
+            .map(|r| collection_priority(c, &r.spec))
+            .unwrap_or(1)
+    });
+    let Some((coll, spec)) = select_write_collection(
+        &colls,
+        custom_devices,
+        device_key,
+        hid_path,
+        vid_pid,
+        dev_conn,
+        vid_pids,
+    ) else {
         return Err(WriteErrKind::Offline);
     };
 
@@ -352,6 +611,34 @@ fn execute_write_worker(
     }
 }
 
+/// Visual cache key for one tray notification icon slot.
+type TrayVisualKey = (IconVisualState, i32, bool, Option<TrayDeviceBadge>);
+
+/// State of one independent fixed-GUID Win32 notification-area slot (`0..MAX_TRAY_SLOTS`).
+struct TrayIconSlot {
+    slot_idx: usize,
+    device_key: Option<String>,
+    added: bool,
+    use_guid: bool,
+    hicon: Option<HICON>,
+    last_visual: Option<TrayVisualKey>,
+    last_tooltip: String,
+}
+
+impl TrayIconSlot {
+    fn new(slot_idx: usize) -> Self {
+        Self {
+            slot_idx,
+            device_key: None,
+            added: false,
+            use_guid: true,
+            hicon: None,
+            last_visual: None,
+            last_tooltip: String::new(),
+        }
+    }
+}
+
 struct TrayApp {
     hwnd: HWND,
     taskbar_created_msg: u32,
@@ -365,16 +652,18 @@ struct TrayApp {
     /// Remembers the last seen logical `key` (`addr_xxxxxx`) for a `(vid, pid)` so that if a
     /// wireless dongle later times out while the mouse sleeps, we still preserve its cached level.
     last_key_by_vid_pid: Vec<((u16, u16), String)>,
+    /// Lightweight per-mouse cached `(DriverInfo, WriteCaps)` for 0ms Flyout opens before async probe finishes.
+    last_drivers: Vec<(String, DriverInfo, WriteCaps)>,
     widget: Option<TaskbarWidget>,
     flyout_hwnd: Option<HWND>,
+    flyout_focus_key: Option<String>,
+    last_flyout_closed_key: Option<String>,
     flyout_gen: u64,
+    probe_gen: u64,
+    probe_in_flight: bool,
     last_flyout_closed_ms: u64,
     last_poll_hhmm: String,
-    icon_added: bool,
-    use_guid: bool,
-    current_icon: Option<HICON>,
-    last_visual: Option<(IconVisualState, i32, bool)>,
-    last_tooltip: String,
+    tray_slots: Vec<TrayIconSlot>,
 }
 
 /// Detailed diagnostic outcome of one `sync_tray_icon` call (used by `--tray-diag`).
@@ -413,17 +702,34 @@ impl TrayApp {
             custom_devices,
             devices: Vec::new(),
             last_key_by_vid_pid: Vec::new(),
+            last_drivers: Vec::new(),
             widget: None,
             flyout_hwnd: None,
+            flyout_focus_key: None,
+            last_flyout_closed_key: None,
             flyout_gen: 0,
+            probe_gen: 0,
+            probe_in_flight: false,
             last_flyout_closed_ms: 0,
             last_poll_hhmm: format_local_hhmm(),
-            icon_added: false,
-            use_guid: true,
-            current_icon: None,
-            last_visual: None,
-            last_tooltip: String::new(),
+            tray_slots: (0..MAX_TRAY_SLOTS).map(TrayIconSlot::new).collect(),
         }
+    }
+
+    fn cache_driver_snapshot(&mut self, key: &str, info: DriverInfo, caps: WriteCaps) {
+        if let Some((_, d, c)) = self.last_drivers.iter_mut().find(|(k, _, _)| k == key) {
+            *d = info;
+            *c = caps;
+        } else {
+            self.last_drivers.push((key.to_string(), info, caps));
+        }
+    }
+
+    fn lookup_cached_driver(&self, key: &str) -> Option<(&DriverInfo, &WriteCaps)> {
+        self.last_drivers
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, d, c)| (d, c))
     }
 
     fn init_widget(&mut self) {
@@ -432,20 +738,34 @@ impl TrayApp {
         }
     }
 
-    fn remove_tray_icon(&mut self) {
-        if self.icon_added {
-            let nid = self.build_notify_data(None, None);
+    fn any_tray_icon_added(&self) -> bool {
+        self.tray_slots.iter().any(|s| s.added)
+    }
+
+    fn remove_tray_slot(&mut self, idx: usize) {
+        let Some(slot) = self.tray_slots.get_mut(idx) else {
+            return;
+        };
+        if slot.added {
+            let nid = build_slot_notify_data(self.hwnd, slot, None, None);
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
-            self.icon_added = false;
-            self.last_visual = None;
-            self.last_tooltip.clear();
+            slot.added = false;
+            slot.last_visual = None;
+            slot.last_tooltip.clear();
+            slot.device_key = None;
         }
-        if let Some(icon) = self.current_icon.take() {
+        if let Some(icon) = slot.hicon.take() {
             unsafe {
                 let _ = DestroyIcon(icon);
             }
+        }
+    }
+
+    fn remove_all_tray_icons(&mut self) {
+        for idx in 0..self.tray_slots.len() {
+            self.remove_tray_slot(idx);
         }
     }
 
@@ -463,12 +783,18 @@ impl TrayApp {
     }
 
     /// Synchronizes whichever display mode is active:
-    /// - `TaskbarWidget`: mounts & paints `[🖱️ 86%]` in `Shell_TrayWnd` and hides the duplicate tray icon;
-    ///   automatically falls back to the Stage 2 tray icon if `Shell_TrayWnd`/`TrayNotifyWnd` is unavailable.
-    /// - `TrayIconOnly`: destroys any taskbar widget and updates the Stage 2 tray digit icon.
+    /// - `TaskbarWidget`: mounts & paints `[🖱️ 86%]` (1 device) or dual-row micro-capsules (2+ devices)
+    ///   in `Shell_TrayWnd` and hides duplicate tray icons; automatically falls back to tray icons if unavailable.
+    /// - `TrayIconOnly`: destroys any taskbar widget and updates independent per-mouse fixed-GUID tray icons.
     fn sync_presentation(&mut self, force_readd: bool) -> Option<TraySyncReport> {
-        let visual = primary_visual_state(&self.devices);
-        let tooltip = format_tooltip(&self.devices, self.settings.language);
+        let slots = build_widget_slots(
+            &self.devices,
+            self.settings.show_sleeping_in_taskbar,
+            self.settings.language,
+        );
+        let default_tip = format_tooltip(&self.devices, self.settings.language);
+
+        let widget_size = self.settings.widget_size;
 
         match self.settings.display_mode {
             DisplayMode::TaskbarWidget => {
@@ -476,21 +802,21 @@ impl TrayApp {
                 let widget_ok = self
                     .widget
                     .as_mut()
-                    .is_some_and(|w| w.sync(visual, &tooltip, force_readd));
+                    .is_some_and(|w| w.sync_slots(&slots, widget_size, &default_tip, force_readd));
                 if widget_ok {
-                    // Hide duplicate Stage 2 tray icon while taskbar widget is active.
-                    self.remove_tray_icon();
+                    // Hide duplicate tray icons while taskbar widget is active.
+                    self.remove_all_tray_icons();
                     None
                 } else {
-                    // Smooth fallback to classic tray digit icon if taskbar cannot be hosted.
-                    self.sync_tray_icon(force_readd)
+                    // Smooth fallback to tray digit icon(s) if taskbar cannot be hosted.
+                    self.sync_tray_icons(force_readd)
                 }
             }
             DisplayMode::TrayIconOnly => {
                 if let Some(w) = self.widget.as_mut() {
                     w.destroy();
                 }
-                self.sync_tray_icon(force_readd)
+                self.sync_tray_icons(force_readd)
             }
         }
     }
@@ -499,19 +825,24 @@ impl TrayApp {
         if self.settings.display_mode != DisplayMode::TaskbarWidget {
             return;
         }
-        let visual = primary_visual_state(&self.devices);
-        let tooltip = format_tooltip(&self.devices, self.settings.language);
+        let slots = build_widget_slots(
+            &self.devices,
+            self.settings.show_sleeping_in_taskbar,
+            self.settings.language,
+        );
+        let default_tip = format_tooltip(&self.devices, self.settings.language);
+        let widget_size = self.settings.widget_size;
         self.init_widget();
         let ok = self
             .widget
             .as_mut()
-            .is_some_and(|w| w.check_layout(visual, &tooltip));
+            .is_some_and(|w| w.check_layout(&slots, widget_size, &default_tip));
         if ok {
-            if self.icon_added {
-                self.remove_tray_icon();
+            if self.any_tray_icon_added() {
+                self.remove_all_tray_icons();
             }
-        } else if !self.icon_added {
-            let _ = self.sync_tray_icon(true);
+        } else if !self.any_tray_icon_added() {
+            let _ = self.sync_tray_icons(true);
         }
     }
 
@@ -519,10 +850,48 @@ impl TrayApp {
         if self.settings.display_mode == mode {
             return;
         }
+        let open_fh = self.flyout_hwnd;
+        if let Some(fh) = open_fh {
+            set_flyout_mode_switch_guard(fh, true);
+        }
         self.settings.display_mode = mode;
         let _ = self.settings.save_file(&self.settings_path);
         self.sync_layout_timer();
         let _ = self.sync_presentation(true);
+        if let Some(fh) = open_fh {
+            if mode == DisplayMode::TaskbarWidget {
+                self.set_widget_tooltip_suppressed(true);
+            }
+            let new_anchor = self.flyout_anchor_rect(Some(0), mode == DisplayMode::TaskbarWidget);
+            reanchor_and_focus_flyout(fh, new_anchor);
+            set_flyout_mode_switch_guard(fh, false);
+        }
+    }
+
+    fn current_flyout_prefs(&self) -> FlyoutPrefs {
+        FlyoutPrefs {
+            display_mode: self.settings.display_mode,
+            widget_size: self.settings.widget_size,
+            poll_interval_mins: normalize_poll_interval_mins(self.settings.poll_interval_mins),
+            language: self.settings.language,
+            show_sleeping: self.settings.show_sleeping_in_taskbar,
+            autostart: is_autostart_enabled(),
+        }
+    }
+
+    fn set_widget_size(&mut self, size: WidgetSize) {
+        if self.settings.widget_size == size {
+            return;
+        }
+        self.settings.widget_size = size;
+        let _ = self.settings.save_file(&self.settings_path);
+        let _ = self.sync_presentation(false);
+    }
+
+    fn toggle_show_sleeping_in_taskbar(&mut self) {
+        self.settings.show_sleeping_in_taskbar = !self.settings.show_sleeping_in_taskbar;
+        let _ = self.settings.save_file(&self.settings_path);
+        let _ = self.sync_presentation(false);
     }
 
     fn set_poll_interval_mins(&mut self, mins: u32) {
@@ -556,19 +925,30 @@ impl TrayApp {
         }
     }
 
-    fn flyout_anchor_rect(&self) -> RECT {
-        if self.settings.display_mode == DisplayMode::TaskbarWidget
-            && let Some(rc) = self.widget.as_ref().and_then(|w| w.window_rect())
+    fn flyout_anchor_rect(&self, slot_idx: Option<usize>, from_widget: bool) -> RECT {
+        if from_widget
+            && self.settings.display_mode == DisplayMode::TaskbarWidget
+            && let Some(rc) = self
+                .widget
+                .as_ref()
+                .and_then(|w| w.slot_window_rect(slot_idx))
         {
             return rc;
         }
-        if self.icon_added {
+        let idx = slot_idx.unwrap_or(0);
+        if let Some(slot) = self.tray_slots.get(idx)
+            && slot.added
+        {
             let ident = NOTIFYICONIDENTIFIER {
                 cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
                 hWnd: self.hwnd,
-                uID: if self.use_guid { 0 } else { FALLBACK_ICON_UID },
-                guidItem: if self.use_guid {
-                    TRAY_ICON_GUID
+                uID: if slot.use_guid {
+                    0
+                } else {
+                    FALLBACK_ICON_UID_BASE + slot.slot_idx as u32
+                },
+                guidItem: if slot.use_guid {
+                    TRAY_ICON_GUIDS[slot.slot_idx]
                 } else {
                     GUID::zeroed()
                 },
@@ -592,139 +972,265 @@ impl TrayApp {
         }
     }
 
-    /// Lazily reads `read_driver_info()` ONLY for currently online mice right when the user clicks
-    /// to open or refresh the flyout. Sleeping mice are NEVER woken and show cached battery state.
-    fn collect_flyout_cards(&mut self) -> Vec<FlyoutCard> {
-        let any_online = self.devices.iter().any(|d| d.online);
-        let colls = if any_online {
-            enumerate_hid()
-        } else {
-            Vec::new()
-        };
-
-        let mut cache_dirty = false;
+    /// Builds an instant 0ms snapshot of `FlyoutCard`s from in-memory `self.devices` and cached
+    /// `(DriverInfo, WriteCaps)` with ZERO blocking HID I/O on the UI thread.
+    fn build_flyout_cards_snapshot(
+        &self,
+        focus_device_key: Option<&str>,
+        pending_async_probe: bool,
+    ) -> Vec<FlyoutCard> {
         let mut cards = Vec::with_capacity(self.devices.len());
-
-        for dev in &mut self.devices {
-            let mut driver_info = None;
-            let mut caps = WriteCaps::default();
-            if dev.online {
-                // Find the matching HID collection for this online logical device.
-                for coll in &colls {
-                    let Some(resolved) = resolve_device(coll.vid, coll.pid, &self.custom_devices)
-                    else {
-                        continue;
-                    };
-                    if !collection_matches(coll, &resolved.spec) {
-                        continue;
-                    }
-                    let key_match = self
-                        .last_key_by_vid_pid
-                        .iter()
-                        .any(|((v, p), k)| *v == coll.vid && *p == coll.pid && k == &dev.key)
-                        || make_device_key(None, coll.vid, coll.pid) == dev.key;
-                    if !key_match || resolved.spec.connection != dev.connection {
-                        continue;
-                    }
-                    if let Ok(info) = read_driver_info(coll, &resolved.spec) {
-                        if !dev.is_custom_name
-                            && let Some(model) = info.detected_model
-                            && dev.name != model
-                        {
-                            dev.name = model.to_string();
-                            if let Some(cached) = self.cache.get(&dev.key).cloned() {
-                                self.cache.upsert(
-                                    &dev.key,
-                                    cached.level,
-                                    cached.level_ts,
-                                    cached.seen_ts,
-                                    Some(model),
-                                    cached.charging,
-                                );
-                                cache_dirty = true;
-                            }
-                        }
-                        caps = write_capabilities(&resolved.spec, &info);
-                        driver_info = Some(info);
-                        break;
-                    }
-                }
-            }
-
+        for dev in &self.devices {
+            let (driver, caps) = if dev.online {
+                self.lookup_cached_driver(&dev.key)
+                    .map(|(d, c)| (Some(d.clone()), c.clone()))
+                    .unwrap_or_else(|| (None, WriteCaps::default()))
+            } else {
+                (None, WriteCaps::default())
+            };
+            let loading_driver = dev.online && driver.is_none() && pending_async_probe;
             cards.push(FlyoutCard {
                 device_key: dev.key.clone(),
+                hid_path: dev.hid_path.clone(),
+                vid_pid: dev.vid_pid,
                 name: dev.name.clone(),
                 percent: dev.percent,
                 voltage_mv: dev.voltage_mv,
                 charging: dev.charging,
                 online: dev.online,
+                loading_driver,
                 connection: dev.connection,
                 protocol: dev.protocol,
-                driver: driver_info,
+                driver,
                 caps,
             });
         }
 
-        if cache_dirty {
-            let _ = self.cache.save_file(&self.cache_path);
-            let _ = self.sync_presentation(false);
-        }
+        // Deterministic ordering: focused mouse first (if clicked), then online before sleeping.
+        cards.sort_by(|a, b| {
+            let a_focus = focus_device_key.is_some_and(|k| k == a.device_key);
+            let b_focus = focus_device_key.is_some_and(|k| k == b.device_key);
+            (!a_focus)
+                .cmp(&!b_focus)
+                .then_with(|| (!a.online).cmp(&!b.online))
+                .then_with(|| a.device_key.cmp(&b.device_key))
+        });
         cards
     }
 
-    fn toggle_flyout(&mut self) {
+    /// Spawns a one-shot ephemeral worker thread (`bh-probe`) to run non-waking online/battery
+    /// checks across all receivers (including sleeping devices to detect newly awakened mice),
+    /// and optionally fetches `read_driver_info()` ONLY for mice that are awake.
+    fn spawn_async_probe(
+        &mut self,
+        fetch_drivers: bool,
+        reload_custom: bool,
+        force_reset_flyout: bool,
+    ) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        if reload_custom {
+            self.custom_devices = load_custom_devices_next_to_exe();
+        }
+        if self.probe_in_flight && !force_reset_flyout && !fetch_drivers {
+            return;
+        }
+        self.probe_gen = self.probe_gen.wrapping_add(1);
+        let probe_gen = self.probe_gen;
+        let flyout_gen = self.flyout_gen;
+        let owner_raw = self.hwnd.0 as isize;
+        let custom_devices = self.custom_devices.clone();
+        self.probe_in_flight = true;
+
+        let spawned = std::thread::Builder::new()
+            .name("bh-probe".into())
+            .spawn(move || {
+                let raw_reads = poll_endpoints_blocking(&custom_devices, fetch_drivers);
+                let payload = Box::into_raw(Box::new(AsyncProbeResult {
+                    probe_gen,
+                    flyout_gen,
+                    force_reset_flyout,
+                    raw_reads,
+                }));
+                let post_ok = unsafe {
+                    PostMessageW(
+                        Some(HWND(owner_raw as *mut c_void)),
+                        WM_ASYNC_PROBE_DONE,
+                        WPARAM(0),
+                        LPARAM(payload as isize),
+                    )
+                    .is_ok()
+                };
+                if !post_ok {
+                    unsafe {
+                        drop(Box::from_raw(payload));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.probe_in_flight = false;
+        }
+    }
+
+    fn set_widget_tooltip_suppressed(&mut self, suppress: bool) {
+        let hover_cleared = self
+            .widget
+            .as_mut()
+            .is_some_and(|w| w.set_tooltip_suppressed(suppress));
+        if hover_cleared && self.settings.display_mode == DisplayMode::TaskbarWidget {
+            let slots = build_widget_slots(
+                &self.devices,
+                self.settings.show_sleeping_in_taskbar,
+                self.settings.language,
+            );
+            let default_tip = format_tooltip(&self.devices, self.settings.language);
+            let widget_size = self.settings.widget_size;
+            if let Some(w) = self.widget.as_mut() {
+                let _ = w.sync_slots(&slots, widget_size, &default_tip, false);
+            }
+        }
+    }
+
+    fn toggle_flyout_for(
+        &mut self,
+        focus_key: Option<&str>,
+        slot_idx: Option<usize>,
+        from_widget: bool,
+    ) {
         if let Some(fh) = self.flyout_hwnd.take() {
+            let same_focus = self.flyout_focus_key.as_deref() == focus_key;
+            self.last_flyout_closed_key = self.flyout_focus_key.take();
             close_flyout(fh);
             self.last_flyout_closed_ms = unsafe { GetTickCount64() };
-            return;
+            if same_focus || focus_key.is_none() {
+                self.set_widget_tooltip_suppressed(false);
+                return;
+            }
+            // User clicked a different mouse slot while Flyout was open: immediately re-open
+            // focused on the newly clicked mouse.
+        } else {
+            let now_ms = unsafe { GetTickCount64() };
+            let clicking_same_slot = focus_key.is_none()
+                || self.last_flyout_closed_key.is_none()
+                || self.last_flyout_closed_key.as_deref() == focus_key;
+            if clicking_same_slot && should_suppress_reopen(now_ms, self.last_flyout_closed_ms) {
+                self.set_widget_tooltip_suppressed(false);
+                return;
+            }
         }
-        let now_ms = unsafe { GetTickCount64() };
-        if should_suppress_reopen(now_ms, self.last_flyout_closed_ms) {
-            return;
-        }
-        let cards = self.collect_flyout_cards();
-        let anchor = self.flyout_anchor_rect();
+        // Suppress tooltip & clear hover lift before opening Flyout.
+        self.set_widget_tooltip_suppressed(true);
+        // 0ms instant open using current in-memory state + cached driver snapshots, then run a
+        // one-shot background wake-check across all receivers (detecting any just-awakened mouse).
+        let cards = self.build_flyout_cards_snapshot(focus_key, true);
+        let anchor = self.flyout_anchor_rect(slot_idx, from_widget);
         self.flyout_gen = self.flyout_gen.wrapping_add(1);
+        self.flyout_focus_key = focus_key.map(str::to_string);
         self.flyout_hwnd = open_flyout(
             self.hwnd,
             anchor,
             cards,
             self.last_poll_hhmm.clone(),
             self.settings.language,
+            FlyoutView::Devices,
+            self.current_flyout_prefs(),
         );
+        if self.flyout_hwnd.is_none() {
+            self.set_widget_tooltip_suppressed(false);
+        }
+        self.spawn_async_probe(true, false, false);
+    }
+
+    /// Opens the Flyout directly in its built-in Settings view (triggered from the right-click menu).
+    fn open_settings_flyout(&mut self) {
+        let prefs = self.current_flyout_prefs();
+        if let Some(fh) = self.flyout_hwnd {
+            update_flyout_prefs(fh, prefs);
+            switch_flyout_view(fh, FlyoutView::Settings);
+            return;
+        }
+        self.set_widget_tooltip_suppressed(true);
+        let cards = self.build_flyout_cards_snapshot(None, true);
+        let from_widget = self.settings.display_mode == DisplayMode::TaskbarWidget;
+        let anchor = self.flyout_anchor_rect(Some(0), from_widget);
+        self.flyout_gen = self.flyout_gen.wrapping_add(1);
+        self.flyout_focus_key = None;
+        self.flyout_hwnd = open_flyout(
+            self.hwnd,
+            anchor,
+            cards,
+            self.last_poll_hhmm.clone(),
+            self.settings.language,
+            FlyoutView::Settings,
+            prefs,
+        );
+        if self.flyout_hwnd.is_none() {
+            self.set_widget_tooltip_suppressed(false);
+        }
+        self.spawn_async_probe(true, false, false);
+    }
+
+    /// Applies preference changes clicked inside the Flyout's built-in Settings view immediately
+    /// without closing the Flyout (allowing live preview of taskbar widget modes and sizes).
+    fn handle_flyout_pref_change(&mut self, flyout_hint: Option<HWND>) {
+        let Some(fh) = self.flyout_hwnd.or(flyout_hint) else {
+            return;
+        };
+        if self.flyout_hwnd.is_none() {
+            self.flyout_hwnd = Some(fh);
+        }
+        let actions = take_pending_prefs(fh);
+        if actions.is_empty() {
+            return;
+        }
+        for act in actions {
+            match act {
+                PrefAction::DisplayMode(mode) => self.set_display_mode(mode),
+                PrefAction::WidgetSize(size) => self.set_widget_size(size),
+                PrefAction::PollInterval(mins) => self.set_poll_interval_mins(mins),
+                PrefAction::Language(lang) => self.set_language(lang),
+                PrefAction::ToggleShowSleeping => self.toggle_show_sleeping_in_taskbar(),
+                PrefAction::ToggleAutostart => {
+                    let _ = set_autostart_enabled(!is_autostart_enabled());
+                }
+            }
+        }
+        if let Some(active_fh) = self.flyout_hwnd {
+            update_flyout_prefs(active_fh, self.current_flyout_prefs());
+        }
     }
 
     fn refresh_open_flyout(&mut self) {
-        let _ = self.poll_batteries(false, true);
-        if let Some(fh) = self.flyout_hwnd {
-            let cards = self.collect_flyout_cards();
-            update_flyout(
-                fh,
-                cards,
-                self.last_poll_hhmm.clone(),
-                self.settings.language,
-            );
-        }
+        self.spawn_async_probe(true, true, true);
     }
 
     /// Offloads a verified hardware parameter write + live readback to a one-shot ephemeral worker
     /// thread (`std::thread::Builder::spawn`), keeping the Win32 UI thread 100% responsive and
     /// leaving zero background threads or heap residency once the write completes.
-    fn handle_flyout_write(&mut self) {
-        let Some(fh) = self.flyout_hwnd else {
+    fn handle_flyout_write(&mut self, flyout_hint: Option<HWND>) {
+        let Some(fh) = self.flyout_hwnd.or(flyout_hint) else {
             return;
         };
+        if self.flyout_hwnd.is_none() {
+            self.flyout_hwnd = Some(fh);
+        }
         let Some(req) = take_pending_write(fh) else {
             return;
         };
-        let Some(dev_conn) = self
-            .devices
-            .iter()
-            .find(|d| d.key == req.device_key && d.online)
-            .map(|d| d.connection)
-        else {
+        let tracked = self.devices.iter().find(|d| d.key == req.device_key);
+        if tracked.is_some_and(|d| !d.online) {
             apply_card_write_result(fh, &req.device_key, Err(WriteErrKind::Offline));
             return;
+        }
+        let dev_conn = tracked.map(|d| d.connection).unwrap_or(req.connection);
+        let hid_path = req
+            .hid_path
+            .or_else(|| tracked.and_then(|d| d.hid_path.clone()));
+        let vid_pid = if req.vid_pid != (0, 0) {
+            req.vid_pid
+        } else {
+            tracked.map(|d| d.vid_pid).unwrap_or((0, 0))
         };
 
         let owner_raw = self.hwnd.0 as isize;
@@ -752,6 +1258,8 @@ impl TrayApp {
             .spawn(move || {
                 let result = execute_write_worker(
                     &device_key,
+                    hid_path.as_deref(),
+                    vid_pid,
                     dev_conn,
                     param,
                     driver_hint,
@@ -814,204 +1322,93 @@ impl TrayApp {
             .map(|(_, k)| k.as_str())
     }
 
-    fn build_notify_data(&self, icon: Option<HICON>, tooltip: Option<&str>) -> NOTIFYICONDATAW {
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: if self.use_guid { 0 } else { FALLBACK_ICON_UID },
-            uCallbackMessage: WM_TRAY_ICON,
-            dwState: NOTIFY_ICON_STATE(0),
-            dwStateMask: NOTIFY_ICON_STATE(0),
-            guidItem: if self.use_guid {
-                TRAY_ICON_GUID
-            } else {
-                GUID::zeroed()
-            },
-            ..Default::default()
-        };
-        let mut flags = NIF_MESSAGE;
-        if self.use_guid {
-            flags |= NIF_GUID;
-        }
-        if let Some(hicon) = icon {
-            nid.hIcon = hicon;
-            flags |= NIF_ICON;
-        }
-        if let Some(tip) = tooltip {
-            let units: Vec<u16> = tip.encode_utf16().take(127).collect();
-            nid.szTip[..units.len()].copy_from_slice(&units);
-            nid.szTip[units.len()] = 0;
-            flags |= NIF_TIP;
-        }
-        nid.uFlags = flags;
-        nid
-    }
-
-    /// Calls `Shell_NotifyIconW(NIM_ADD)` with automatic `NIF_GUID` -> `hWnd + uID` fallback.
-    fn try_add_icon(
-        &mut self,
-        icon_handle: HICON,
-        tooltip: &str,
-        report: &mut TraySyncReport,
-    ) -> bool {
-        if self.use_guid {
-            report.guid_attempted = true;
-            let nid_guid = self.build_notify_data(Some(icon_handle), Some(tooltip));
-            let (ok1, err1) = unsafe {
-                SetLastError(NO_ERROR);
-                let ok = Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool();
-                let err = GetLastError().0;
-                (ok, err)
-            };
-            if ok1 {
-                report.guid_ok = true;
-                report.guid_err = 0;
-                report.active_mode = "NIF_GUID";
-                return true;
-            }
-            // Retry once after NIM_DELETE in case a previously force-killed instance left a stale GUID slot.
-            let (ok2, err2) = unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid_guid);
-                SetLastError(NO_ERROR);
-                let ok = Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool();
-                let err = GetLastError().0;
-                (ok, err)
-            };
-            if ok2 {
-                report.guid_ok = true;
-                report.guid_err = 0;
-                report.active_mode = "NIF_GUID (cleared stale slot)";
-                return true;
-            }
-            report.guid_ok = false;
-            report.guid_err = if err2 != 0 { err2 } else { err1 };
-            // Permanently switch to classic hWnd + uID mode for this session.
-            self.use_guid = false;
-        }
-
-        report.uid_attempted = true;
-        let nid_uid = self.build_notify_data(Some(icon_handle), Some(tooltip));
-        let (ok_uid1, err_uid1) = unsafe {
-            SetLastError(NO_ERROR);
-            let ok = Shell_NotifyIconW(NIM_ADD, &nid_uid).as_bool();
-            let err = GetLastError().0;
-            (ok, err)
-        };
-        if ok_uid1 {
-            report.uid_ok = true;
-            report.uid_err = 0;
-            report.active_mode = "hWnd + uID (fallback)";
-            return true;
-        }
-        let (ok_uid2, err_uid2) = unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid_uid);
-            SetLastError(NO_ERROR);
-            let ok = Shell_NotifyIconW(NIM_ADD, &nid_uid).as_bool();
-            let err = GetLastError().0;
-            (ok, err)
-        };
-        report.uid_ok = ok_uid2;
-        report.uid_err = if ok_uid2 {
-            0
-        } else if err_uid2 != 0 {
-            err_uid2
-        } else {
-            err_uid1
-        };
-        report.active_mode = if ok_uid2 {
-            "hWnd + uID (fallback, cleared stale)"
-        } else {
-            "FAILED"
-        };
-        ok_uid2
-    }
-
-    fn sync_tray_icon(&mut self, force_readd: bool) -> Option<TraySyncReport> {
+    /// Synchronizes up to `MAX_TRAY_SLOTS` independent fixed-GUID tray icons (1 per displayed mouse),
+    /// immediately deleting (`NIM_DELETE`) & freeing (`DestroyIcon`) any removed/hidden slots.
+    fn sync_tray_icons(&mut self, force_readd: bool) -> Option<TraySyncReport> {
         if self.hwnd.0.is_null() {
             return None;
         }
-        let visual = primary_visual_state(&self.devices);
         let size = query_tray_icon_size();
         let light = is_taskbar_light_theme();
-        let tooltip = format_tooltip(&self.devices, self.settings.language);
+        let lang = self.settings.language;
 
-        let visual_key = (visual, size, light);
-        let need_new_icon = self.current_icon.is_none() || self.last_visual != Some(visual_key);
-        let need_update =
-            force_readd || !self.icon_added || need_new_icon || self.last_tooltip != tooltip;
-        if !need_update {
-            return None;
+        let displayed =
+            select_displayed_devices(&self.devices, self.settings.show_sleeping_in_taskbar);
+        let multi = displayed.len() >= 2;
+
+        struct DesiredSlot {
+            device_key: Option<String>,
+            visual: IconVisualState,
+            badge: Option<TrayDeviceBadge>,
+            tooltip: String,
         }
 
-        let icon_diag = if need_new_icon {
-            Some(render_tray_icon_checked(size, visual, light))
+        let mut desired: Vec<DesiredSlot> = Vec::new();
+        if displayed.is_empty() {
+            desired.push(DesiredSlot {
+                device_key: None,
+                visual: IconVisualState {
+                    percent: None,
+                    charging: false,
+                    sleeping: false,
+                },
+                badge: None,
+                tooltip: format_tooltip(&self.devices, lang),
+            });
+        } else if !multi {
+            let d = displayed[0];
+            desired.push(DesiredSlot {
+                device_key: Some(d.key.clone()),
+                visual: device_visual_state(d),
+                badge: None,
+                tooltip: format_tooltip(&self.devices, lang),
+            });
         } else {
-            None
-        };
-        let new_icon = icon_diag.and_then(|d| d.hicon);
-        let active_icon = new_icon.or(self.current_icon);
-
-        let mut report = TraySyncReport {
-            action: if !self.icon_added || force_readd {
-                "NIM_ADD"
-            } else {
-                "NIM_MODIFY"
-            },
-            cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            icon_diag,
-            hicon_raw: active_icon.map(|h| h.0 as usize).unwrap_or(0),
-            guid_attempted: false,
-            guid_ok: false,
-            guid_err: 0,
-            uid_attempted: false,
-            uid_ok: false,
-            uid_err: 0,
-            final_ok: false,
-            active_mode: if self.use_guid {
-                "NIF_GUID"
-            } else {
-                "hWnd + uID (fallback)"
-            },
-            tooltip: tooltip.clone(),
-        };
-
-        let Some(icon_handle) = active_icon else {
-            report.active_mode = "NO_HICON";
-            return Some(report);
-        };
-
-        let ok = if !self.icon_added || force_readd {
-            self.try_add_icon(icon_handle, &tooltip, &mut report)
-        } else {
-            let nid = self.build_notify_data(Some(icon_handle), Some(&tooltip));
-            let mod_ok = unsafe {
-                SetLastError(NO_ERROR);
-                Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
-            };
-            if mod_ok {
-                true
-            } else {
-                report.action = "NIM_MODIFY->NIM_ADD";
-                self.try_add_icon(icon_handle, &tooltip, &mut report)
-            }
-        };
-
-        report.final_ok = ok;
-        if ok {
-            self.icon_added = true;
-            self.last_visual = Some(visual_key);
-            self.last_tooltip = tooltip;
-        }
-
-        if let Some(fresh) = new_icon
-            && let Some(old) = self.current_icon.replace(fresh)
-        {
-            unsafe {
-                let _ = DestroyIcon(old);
+            let mut brand_counts = [0usize; 4];
+            for d in displayed.into_iter().take(MAX_TRAY_SLOTS) {
+                let b_idx = match d.brand {
+                    Brand::Pulsar => 0,
+                    Brand::Scyrox => 1,
+                    Brand::Atk => 2,
+                    Brand::Wlmouse => 3,
+                };
+                let occ = brand_counts[b_idx];
+                brand_counts[b_idx] += 1;
+                desired.push(DesiredSlot {
+                    device_key: Some(d.key.clone()),
+                    visual: device_visual_state(d),
+                    badge: Some(TrayDeviceBadge {
+                        tag: tray_device_tag(&d.name, d.custom_short_name.as_deref()),
+                        accent: brand_accent_color(d.brand, occ, light),
+                    }),
+                    tooltip: format_single_device_tooltip(d, lang),
+                });
             }
         }
 
-        Some(report)
+        // Immediately remove & destroy any surplus tray icon slots when mice unplug or hide.
+        for idx in desired.len()..self.tray_slots.len() {
+            self.remove_tray_slot(idx);
+        }
+
+        let mut primary_report: Option<TraySyncReport> = None;
+        for (idx, target) in desired.into_iter().enumerate() {
+            let rep = sync_one_tray_slot(
+                self.hwnd,
+                &mut self.tray_slots[idx],
+                target.device_key,
+                target.visual,
+                target.badge,
+                &target.tooltip,
+                size,
+                light,
+                force_readd,
+            );
+            if idx == 0 {
+                primary_report = rep;
+            }
+        }
+        primary_report
     }
 
     /// Polls all connected whitelisted + custom wireless mice using ONLY lightweight `read_battery()`.
@@ -1031,48 +1428,27 @@ impl TrayApp {
         if reload_custom {
             self.custom_devices = load_custom_devices_next_to_exe();
         }
+        let raw_reads = poll_endpoints_blocking(&self.custom_devices, false);
+        self.apply_polled_endpoints(raw_reads)
+    }
 
-        let colls = enumerate_hid();
+    /// Applies polled endpoint results (from either synchronous `poll_batteries` or asynchronous
+    /// wake-check `WM_ASYNC_PROBE_DONE`): resolves canonical keys, smooths battery levels, updates
+    /// exact `hid_path` bindings & cached `DriverInfo`, saves cache, and redraws taskbar/tray UI.
+    fn apply_polled_endpoints(
+        &mut self,
+        mut raw_reads: Vec<RawPolledEndpoint>,
+    ) -> Option<TraySyncReport> {
         let now = now_unix_secs();
-        let mut seen_instances: Vec<String> = Vec::new();
-        let mut raw_reads = Vec::new();
-
-        // Phase 1: poll all matched collections first (short-lived HID handles) so wired & wireless
-        // endpoints of the same physical mouse can be cross-linked before key resolution & smoothing.
-        for coll in &colls {
-            let Some((spec, resolved_name, is_custom)) =
-                resolve_device(coll.vid, coll.pid, &self.custom_devices)
-                    .map(|r| (r.spec, r.display_name.to_string(), r.is_custom))
-            else {
-                continue;
-            };
-            if !collection_matches(coll, &spec) {
-                continue;
-            }
-            let instance_key = format!(
-                "{:04x}:{:04x}:{}",
-                coll.vid,
-                coll.pid,
-                coll.instance_prefix().to_ascii_lowercase()
-            );
-            if seen_instances.iter().any(|k| k == &instance_key) {
-                continue;
-            }
-            seen_instances.push(instance_key);
-
-            // Strictly call ONLY lightweight `read_battery()` (opens & immediately closes HID handle).
-            let read_res = read_battery(coll, &spec);
-            raw_reads.push((coll.vid, coll.pid, spec, resolved_name, is_custom, read_res));
-        }
 
         // Collect all known wireless sibling keys (from this poll's wireless endpoints + previous
         // tracked memory) so wired endpoints without an RF address inherit their sibling's key.
         let mut sibling_keys: Vec<(String, Brand, ProtocolKind, ConnectionMode, bool)> = Vec::new();
-        for &(vid, pid, spec, _, _, ref read_res) in &raw_reads {
-            if spec.connection != ConnectionMode::Wireless {
+        for ep in &raw_reads {
+            if ep.spec.connection != ConnectionMode::Wireless {
                 continue;
             }
-            let (addr, online) = match read_res {
+            let (addr, online) = match &ep.battery {
                 Ok(bat) => (bat.device_addr, bat.online),
                 Err(_) => (None, false),
             };
@@ -1080,12 +1456,18 @@ impl TrayApp {
                 && (a0 != 0 || a1 != 0 || a2 != 0)
             {
                 format!("addr_{a0:02x}{a1:02x}{a2:02x}")
-            } else if let Some(rem) = self.lookup_remembered_key(vid, pid) {
+            } else if let Some(rem) = self.lookup_remembered_key(ep.vid, ep.pid) {
                 rem.to_string()
             } else {
-                make_device_key(None, vid, pid)
+                make_device_key(None, ep.vid, ep.pid)
             };
-            sibling_keys.push((k, spec.brand, spec.protocol, spec.connection, online));
+            sibling_keys.push((
+                k,
+                ep.spec.brand,
+                ep.spec.protocol,
+                ep.spec.connection,
+                online,
+            ));
         }
         for prev_dev in &self.devices {
             if prev_dev.connection == ConnectionMode::Wireless
@@ -1113,14 +1495,25 @@ impl TrayApp {
 
         // Process non-charging readings before charging readings within the same poll pass so
         // simultaneous wireless + wired hot-plug snapshots always preserve the charging state last.
-        raw_reads.sort_by_key(|r| matches!(r.5, Ok(ref b) if b.charging == Some(true)));
+        raw_reads.sort_by_key(|r| matches!(r.battery, Ok(ref b) if b.charging == Some(true)));
 
         // Phase 2: resolve canonical keys (wired & wireless unified), smooth via `battery_state`,
         // persist cache, and merge endpoints of the same physical mouse.
         let mut next_devices: Vec<TrackedDevice> = Vec::new();
         let mut cache_dirty = false;
 
-        for (vid, pid, spec, resolved_name, is_custom, read_res) in raw_reads {
+        for ep in raw_reads {
+            let RawPolledEndpoint {
+                vid,
+                pid,
+                hid_path,
+                spec,
+                resolved_name,
+                custom_short,
+                is_custom,
+                battery: read_res,
+                driver,
+            } = ep;
             let remembered = self.lookup_remembered_key(vid, pid).map(str::to_string);
             match read_res {
                 Ok(bat) if bat.online => {
@@ -1145,10 +1538,13 @@ impl TrayApp {
                         charging,
                     );
 
+                    let driver_model = driver.as_ref().and_then(|(d, _)| d.detected_model);
+                    let detected_model = driver_model.or(bat.detected_model);
+
                     let prev_cached = self.cache.get(&key).cloned();
                     let display_name = if is_custom {
                         resolved_name.clone()
-                    } else if let Some(model) = bat.detected_model {
+                    } else if let Some(model) = detected_model {
                         model.to_string()
                     } else if let Some(cached_name) =
                         prev_cached.as_ref().and_then(|c| c.name.as_deref())
@@ -1158,30 +1554,39 @@ impl TrayApp {
                         resolved_name.clone()
                     };
 
-                    let display_pct = target.map(|t| {
-                        let (lvl, lvl_ts) = smooth_battery_level(
-                            prev_cached.as_ref(),
-                            t,
-                            bat.percent,
-                            charging,
-                            now,
-                        );
-                        let persist_name = if is_custom {
-                            Some(resolved_name.as_str())
-                        } else {
-                            bat.detected_model
-                        };
-                        self.cache
-                            .upsert(&key, lvl, lvl_ts, now, persist_name, charging);
-                        cache_dirty = true;
-                        lvl
-                    });
+                    let display_pct = target
+                        .map(|t| {
+                            let (lvl, lvl_ts) = smooth_battery_level(
+                                prev_cached.as_ref(),
+                                t,
+                                bat.percent,
+                                charging,
+                                now,
+                            );
+                            let persist_name = if is_custom {
+                                Some(resolved_name.as_str())
+                            } else {
+                                detected_model
+                            };
+                            self.cache
+                                .upsert(&key, lvl, lvl_ts, now, persist_name, charging);
+                            cache_dirty = true;
+                            lvl
+                        })
+                        .or_else(|| prev_cached.as_ref().map(|c| c.level));
+
+                    if let Some((info, caps)) = driver {
+                        self.cache_driver_snapshot(&key, info, caps);
+                    }
 
                     merge_tracked_device(
                         &mut next_devices,
                         TrackedDevice {
                             key,
+                            hid_path: Some(hid_path),
+                            vid_pid: (vid, pid),
                             name: display_name,
+                            custom_short_name: custom_short,
                             is_custom_name: is_custom,
                             percent: display_pct,
                             voltage_mv: bat.voltage_mv,
@@ -1231,7 +1636,10 @@ impl TrayApp {
                         &mut next_devices,
                         TrackedDevice {
                             key,
+                            hid_path: Some(hid_path),
+                            vid_pid: (vid, pid),
                             name,
+                            custom_short_name: custom_short,
                             is_custom_name: is_custom,
                             percent: pct,
                             voltage_mv: None,
@@ -1276,7 +1684,10 @@ impl TrayApp {
                         &mut next_devices,
                         TrackedDevice {
                             key,
+                            hid_path: Some(hid_path),
+                            vid_pid: (vid, pid),
                             name,
+                            custom_short_name: custom_short,
                             is_custom_name: is_custom,
                             percent: pct,
                             voltage_mv: None,
@@ -1301,118 +1712,33 @@ impl TrayApp {
     }
 
     fn show_context_menu(&mut self) {
+        // Immediately pop & disable taskbar widget tooltip and clear hover before menu opens so
+        // the tooltip can never pop over and obscure bottom items like "Exit".
+        self.set_widget_tooltip_suppressed(true);
         if let Some(fh) = self.flyout_hwnd.take() {
+            self.last_flyout_closed_key = self.flyout_focus_key.take();
             close_flyout(fh);
             self.last_flyout_closed_ms = unsafe { GetTickCount64() };
         }
+        // Lightweight off-thread wake check when opening the right-click menu (0ms menu latency).
+        self.spawn_async_probe(false, false, false);
         let lang = self.settings.language;
         let tr = i18n::strings(lang);
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
+                self.set_widget_tooltip_suppressed(false);
                 return;
             };
-            let is_widget = self.settings.display_mode == DisplayMode::TaskbarWidget;
-            let poll_mins = normalize_poll_interval_mins(self.settings.poll_interval_mins);
-            let autostart_on = is_autostart_enabled();
-
             let append_item = |menu, flags, id: usize, text: &str| {
                 let wide = i18n::to_wide_null(text);
                 let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
             };
 
+            // Minimal single-level 3-item menu (zero cascading `>` submenus):
+            // 1. Refresh Now  2. Preferences (opens Flyout Settings view)  3. Exit
             append_item(hmenu, MF_STRING, IDM_REFRESH, tr.menu_refresh);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-
-            if let Ok(mode_sub) = CreatePopupMenu() {
-                append_item(
-                    mode_sub,
-                    MF_STRING | if is_widget { MF_CHECKED } else { MF_UNCHECKED },
-                    IDM_MODE_WIDGET,
-                    tr.menu_mode_widget,
-                );
-                append_item(
-                    mode_sub,
-                    MF_STRING | if !is_widget { MF_CHECKED } else { MF_UNCHECKED },
-                    IDM_MODE_TRAY,
-                    tr.menu_mode_tray,
-                );
-                append_item(hmenu, MF_POPUP, mode_sub.0 as usize, tr.menu_display_mode);
-            }
-
-            if let Ok(poll_sub) = CreatePopupMenu() {
-                append_item(
-                    poll_sub,
-                    MF_STRING
-                        | if poll_mins == 5 {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        },
-                    IDM_POLL_5,
-                    tr.menu_poll_5,
-                );
-                append_item(
-                    poll_sub,
-                    MF_STRING
-                        | if poll_mins == 10 {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        },
-                    IDM_POLL_10,
-                    tr.menu_poll_10,
-                );
-                append_item(
-                    poll_sub,
-                    MF_STRING
-                        | if poll_mins == 15 {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        },
-                    IDM_POLL_15,
-                    tr.menu_poll_15,
-                );
-                append_item(hmenu, MF_POPUP, poll_sub.0 as usize, tr.menu_poll_interval);
-            }
-
-            if let Ok(lang_sub) = CreatePopupMenu() {
-                append_item(
-                    lang_sub,
-                    MF_STRING
-                        | if lang == Lang::Zh {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        },
-                    IDM_LANG_ZH,
-                    tr.menu_lang_zh,
-                );
-                append_item(
-                    lang_sub,
-                    MF_STRING
-                        | if lang == Lang::En {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        },
-                    IDM_LANG_EN,
-                    tr.menu_lang_en,
-                );
-                append_item(hmenu, MF_POPUP, lang_sub.0 as usize, tr.menu_language);
-            }
-
-            append_item(
-                hmenu,
-                MF_STRING
-                    | if autostart_on {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
-                IDM_AUTOSTART,
-                tr.menu_autostart,
-            );
+            append_item(hmenu, MF_STRING, IDM_PREFERENCES, tr.menu_preferences);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
             append_item(hmenu, MF_STRING, IDM_EXIT, tr.menu_exit);
 
@@ -1430,6 +1756,9 @@ impl TrayApp {
             );
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(hmenu);
+        }
+        if self.flyout_hwnd.is_none() {
+            self.set_widget_tooltip_suppressed(false);
         }
     }
 
@@ -1454,8 +1783,219 @@ impl TrayApp {
         if let Some(w) = self.widget.as_mut() {
             w.destroy();
         }
-        self.remove_tray_icon();
+        self.remove_all_tray_icons();
     }
+}
+
+fn build_slot_notify_data(
+    hwnd: HWND,
+    slot: &TrayIconSlot,
+    icon: Option<HICON>,
+    tooltip: Option<&str>,
+) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: if slot.use_guid {
+            0
+        } else {
+            FALLBACK_ICON_UID_BASE + slot.slot_idx as u32
+        },
+        uCallbackMessage: WM_TRAY_ICON_BASE + slot.slot_idx as u32,
+        dwState: NOTIFY_ICON_STATE(0),
+        dwStateMask: NOTIFY_ICON_STATE(0),
+        guidItem: if slot.use_guid {
+            TRAY_ICON_GUIDS[slot.slot_idx]
+        } else {
+            GUID::zeroed()
+        },
+        ..Default::default()
+    };
+    let mut flags = NIF_MESSAGE;
+    if slot.use_guid {
+        flags |= NIF_GUID;
+    }
+    if let Some(hicon) = icon {
+        nid.hIcon = hicon;
+        flags |= NIF_ICON;
+    }
+    if let Some(tip) = tooltip {
+        let units: Vec<u16> = tip.encode_utf16().take(127).collect();
+        nid.szTip[..units.len()].copy_from_slice(&units);
+        nid.szTip[units.len()] = 0;
+        flags |= NIF_TIP;
+    }
+    nid.uFlags = flags;
+    nid
+}
+
+fn try_add_slot_icon(
+    hwnd: HWND,
+    slot: &mut TrayIconSlot,
+    icon_handle: HICON,
+    tooltip: &str,
+    report: &mut TraySyncReport,
+) -> bool {
+    if slot.use_guid {
+        report.guid_attempted = true;
+        let nid_guid = build_slot_notify_data(hwnd, slot, Some(icon_handle), Some(tooltip));
+        let (ok1, err1) = unsafe {
+            SetLastError(NO_ERROR);
+            let ok = Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool();
+            let err = GetLastError().0;
+            (ok, err)
+        };
+        if ok1 {
+            report.guid_ok = true;
+            report.guid_err = 0;
+            report.active_mode = "NIF_GUID";
+            return true;
+        }
+        let (ok2, err2) = unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid_guid);
+            SetLastError(NO_ERROR);
+            let ok = Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool();
+            let err = GetLastError().0;
+            (ok, err)
+        };
+        if ok2 {
+            report.guid_ok = true;
+            report.guid_err = 0;
+            report.active_mode = "NIF_GUID (cleared stale slot)";
+            return true;
+        }
+        report.guid_ok = false;
+        report.guid_err = if err2 != 0 { err2 } else { err1 };
+        slot.use_guid = false;
+    }
+
+    report.uid_attempted = true;
+    let nid_uid = build_slot_notify_data(hwnd, slot, Some(icon_handle), Some(tooltip));
+    let (ok_uid1, err_uid1) = unsafe {
+        SetLastError(NO_ERROR);
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid_uid).as_bool();
+        let err = GetLastError().0;
+        (ok, err)
+    };
+    if ok_uid1 {
+        report.uid_ok = true;
+        report.uid_err = 0;
+        report.active_mode = "hWnd + uID (fallback)";
+        return true;
+    }
+    let (ok_uid2, err_uid2) = unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid_uid);
+        SetLastError(NO_ERROR);
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid_uid).as_bool();
+        let err = GetLastError().0;
+        (ok, err)
+    };
+    report.uid_ok = ok_uid2;
+    report.uid_err = if ok_uid2 {
+        0
+    } else if err_uid2 != 0 {
+        err_uid2
+    } else {
+        err_uid1
+    };
+    report.active_mode = if ok_uid2 {
+        "hWnd + uID (fallback, cleared stale)"
+    } else {
+        "FAILED"
+    };
+    ok_uid2
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_one_tray_slot(
+    hwnd: HWND,
+    slot: &mut TrayIconSlot,
+    device_key: Option<String>,
+    visual: IconVisualState,
+    badge: Option<TrayDeviceBadge>,
+    tooltip: &str,
+    size: i32,
+    light: bool,
+    force_readd: bool,
+) -> Option<TraySyncReport> {
+    slot.device_key = device_key;
+    let visual_key: TrayVisualKey = (visual, size, light, badge);
+    let need_new_icon = slot.hicon.is_none() || slot.last_visual != Some(visual_key);
+    let need_update = force_readd || !slot.added || need_new_icon || slot.last_tooltip != tooltip;
+    if !need_update {
+        return None;
+    }
+
+    let icon_diag = if need_new_icon {
+        Some(render_tray_icon_with_badge(size, visual, light, badge))
+    } else {
+        None
+    };
+    let new_icon = icon_diag.and_then(|d| d.hicon);
+    let active_icon = new_icon.or(slot.hicon);
+
+    let mut report = TraySyncReport {
+        action: if !slot.added || force_readd {
+            "NIM_ADD"
+        } else {
+            "NIM_MODIFY"
+        },
+        cb_size: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        icon_diag,
+        hicon_raw: active_icon.map(|h| h.0 as usize).unwrap_or(0),
+        guid_attempted: false,
+        guid_ok: false,
+        guid_err: 0,
+        uid_attempted: false,
+        uid_ok: false,
+        uid_err: 0,
+        final_ok: false,
+        active_mode: if slot.use_guid {
+            "NIF_GUID"
+        } else {
+            "hWnd + uID (fallback)"
+        },
+        tooltip: tooltip.to_string(),
+    };
+
+    let Some(icon_handle) = active_icon else {
+        report.active_mode = "NO_HICON";
+        return Some(report);
+    };
+
+    let ok = if !slot.added || force_readd {
+        try_add_slot_icon(hwnd, slot, icon_handle, tooltip, &mut report)
+    } else {
+        let nid = build_slot_notify_data(hwnd, slot, Some(icon_handle), Some(tooltip));
+        let mod_ok = unsafe {
+            SetLastError(NO_ERROR);
+            Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+        };
+        if mod_ok {
+            true
+        } else {
+            report.action = "NIM_MODIFY->NIM_ADD";
+            try_add_slot_icon(hwnd, slot, icon_handle, tooltip, &mut report)
+        }
+    };
+
+    report.final_ok = ok;
+    if ok {
+        slot.added = true;
+        slot.last_visual = Some(visual_key);
+        slot.last_tooltip.clear();
+        slot.last_tooltip.push_str(tooltip);
+    }
+
+    if let Some(fresh) = new_icon
+        && let Some(old) = slot.hicon.replace(fresh)
+    {
+        unsafe {
+            let _ = DestroyIcon(old);
+        }
+    }
+
+    Some(report)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1476,7 +2016,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let app = unsafe { &mut *ptr };
 
     if app.taskbar_created_msg != 0 && msg == app.taskbar_created_msg {
-        app.icon_added = false;
+        for slot in &mut app.tray_slots {
+            slot.added = false;
+        }
         if let Some(w) = app.widget.as_mut() {
             w.destroy();
         }
@@ -1484,18 +2026,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return LRESULT(0);
     }
 
-    match msg {
-        WM_TRAY_ICON => {
-            let mouse_msg = (lparam.0 as u32) & 0xFFFF;
-            if mouse_msg == WM_LBUTTONUP {
-                app.toggle_flyout();
-            } else if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
-                app.show_context_menu();
-            }
-            LRESULT(0)
+    if msg >= WM_TRAY_ICON_BASE && msg < WM_TRAY_ICON_BASE + MAX_TRAY_SLOTS as u32 {
+        let slot_idx = (msg - WM_TRAY_ICON_BASE) as usize;
+        let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+        if mouse_msg == WM_LBUTTONUP {
+            let focus_key = app
+                .tray_slots
+                .get(slot_idx)
+                .and_then(|s| s.device_key.clone());
+            app.toggle_flyout_for(focus_key.as_deref(), Some(slot_idx), false);
+        } else if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+            app.show_context_menu();
         }
+        return LRESULT(0);
+    }
+
+    match msg {
         WM_WIDGET_CLICK => {
-            app.toggle_flyout();
+            let click_x = lparam.0 as i32;
+            let (slot_idx, focus_key) = app
+                .widget
+                .as_ref()
+                .map(|w| {
+                    let idx = w.hit_test_slot(click_x);
+                    let key = idx.and_then(|i| w.slot_device_key(i)).map(str::to_string);
+                    (idx, key)
+                })
+                .unwrap_or((None, None));
+            app.toggle_flyout_for(focus_key.as_deref(), slot_idx, true);
             LRESULT(0)
         }
         WM_FLYOUT_REFRESH => {
@@ -1506,14 +2064,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.set_language(app.settings.language.toggle());
             LRESULT(0)
         }
+        WM_FLYOUT_PREF_CHANGE => {
+            let hint = if wparam.0 != 0 {
+                Some(HWND(wparam.0 as *mut c_void))
+            } else {
+                None
+            };
+            app.handle_flyout_pref_change(hint);
+            LRESULT(0)
+        }
         WM_FLYOUT_WRITE => {
-            app.handle_flyout_write();
+            let hint = if wparam.0 != 0 {
+                Some(HWND(wparam.0 as *mut c_void))
+            } else {
+                None
+            };
+            app.handle_flyout_write(hint);
             LRESULT(0)
         }
         WM_FLYOUT_WRITE_DONE => {
             let raw = lparam.0 as *mut AsyncWriteResult;
             if !raw.is_null() {
                 let res = unsafe { Box::from_raw(raw) };
+                if let Ok((ref info, ref caps)) = res.result {
+                    app.cache_driver_snapshot(&res.device_key, info.clone(), caps.clone());
+                }
                 if app.flyout_gen == res.flyout_gen
                     && let Some(fh) = app.flyout_hwnd
                     && fh.0 as isize == res.flyout_hwnd_raw
@@ -1523,20 +2098,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_ASYNC_PROBE_DONE => {
+            let raw = lparam.0 as *mut AsyncProbeResult;
+            if !raw.is_null() {
+                let res = unsafe { Box::from_raw(raw) };
+                if res.probe_gen == app.probe_gen {
+                    app.probe_in_flight = false;
+                }
+                let _ = app.apply_polled_endpoints(res.raw_reads);
+                if let Some(fh) = app.flyout_hwnd
+                    && (res.flyout_gen == app.flyout_gen || res.force_reset_flyout)
+                {
+                    let focus = app.flyout_focus_key.clone();
+                    let cards = app.build_flyout_cards_snapshot(focus.as_deref(), false);
+                    if res.force_reset_flyout {
+                        update_flyout(fh, cards, app.last_poll_hhmm.clone(), app.settings.language);
+                    } else {
+                        update_flyout_live(
+                            fh,
+                            cards,
+                            app.last_poll_hhmm.clone(),
+                            app.settings.language,
+                        );
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_FLYOUT_CLOSED => {
-            app.flyout_hwnd = None;
-            app.last_flyout_closed_ms = unsafe { GetTickCount64() };
+            let closed_raw = wparam.0 as isize;
+            if should_clear_flyout_on_closed(app.flyout_hwnd, closed_raw) {
+                app.flyout_hwnd = None;
+                app.last_flyout_closed_key = app.flyout_focus_key.take();
+                app.last_flyout_closed_ms = unsafe { GetTickCount64() };
+                app.set_widget_tooltip_suppressed(false);
+            }
             LRESULT(0)
         }
         WM_WIDGET_HOVER => {
-            let hovered = wparam.0 != 0;
-            if app.settings.display_mode == DisplayMode::TaskbarWidget
-                && let Some(w) = app.widget.as_mut()
-                && w.set_hovered(hovered)
-            {
-                let visual = primary_visual_state(&app.devices);
-                let tip = format_tooltip(&app.devices, app.settings.language);
-                let _ = w.sync(visual, &tip, false);
+            let inside = wparam.0 != 0;
+            let hover_x = lparam.0 as i32;
+            if app.settings.display_mode == DisplayMode::TaskbarWidget {
+                let slots = build_widget_slots(
+                    &app.devices,
+                    app.settings.show_sleeping_in_taskbar,
+                    app.settings.language,
+                );
+                let default_tip = format_tooltip(&app.devices, app.settings.language);
+                let widget_size = app.settings.widget_size;
+                if let Some(w) = app.widget.as_mut()
+                    && w.set_hover_at(inside, hover_x)
+                {
+                    let _ = w.sync_slots(&slots, widget_size, &default_tip, false);
+                }
             }
             LRESULT(0)
         }
@@ -1554,19 +2168,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 IDM_REFRESH => {
                     let _ = app.poll_batteries(false, true);
                 }
-                IDM_MODE_WIDGET => {
-                    app.set_display_mode(DisplayMode::TaskbarWidget);
-                }
-                IDM_MODE_TRAY => {
-                    app.set_display_mode(DisplayMode::TrayIconOnly);
-                }
-                IDM_POLL_5 => app.set_poll_interval_mins(5),
-                IDM_POLL_10 => app.set_poll_interval_mins(10),
-                IDM_POLL_15 => app.set_poll_interval_mins(15),
-                IDM_LANG_ZH => app.set_language(Lang::Zh),
-                IDM_LANG_EN => app.set_language(Lang::En),
-                IDM_AUTOSTART => {
-                    let _ = set_autostart_enabled(!is_autostart_enabled());
+                IDM_PREFERENCES => {
+                    app.open_settings_flyout();
                 }
                 IDM_EXIT => unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -1906,7 +2509,10 @@ mod tests {
     fn dev(key: &str, name: &str, pct: Option<u8>, chg: bool, online: bool) -> TrackedDevice {
         TrackedDevice {
             key: key.into(),
+            hid_path: None,
+            vid_pid: (0x3710, 0x5504),
             name: name.into(),
+            custom_short_name: None,
             is_custom_name: false,
             percent: pct,
             voltage_mv: None,
@@ -2045,8 +2651,8 @@ mod tests {
 
     #[test]
     fn notify_icon_data_sets_cbsize_non_hidden_and_switches_guid_to_uid_fallback() {
-        let mut app = TrayApp::new();
-        let nid_guid = app.build_notify_data(None, Some("TenZ 2.0: 75%"));
+        let mut slot = TrayIconSlot::new(0);
+        let nid_guid = build_slot_notify_data(HWND::default(), &slot, None, Some("TenZ 2.0: 75%"));
         assert_eq!(
             nid_guid.cbSize,
             std::mem::size_of::<NOTIFYICONDATAW>() as u32
@@ -2054,18 +2660,147 @@ mod tests {
         assert_eq!(nid_guid.dwState.0, 0);
         assert_eq!(nid_guid.dwStateMask.0, 0);
         assert!((nid_guid.uFlags.0 & NIF_GUID.0) != 0);
-        assert_eq!(nid_guid.guidItem, TRAY_ICON_GUID);
+        assert_eq!(nid_guid.guidItem, TRAY_ICON_GUIDS[0]);
+        assert_eq!(nid_guid.uCallbackMessage, WM_TRAY_ICON_BASE);
 
-        app.use_guid = false;
-        let nid_uid = app.build_notify_data(None, Some("TenZ 2.0: 75%"));
+        slot.use_guid = false;
+        let nid_uid = build_slot_notify_data(HWND::default(), &slot, None, Some("TenZ 2.0: 75%"));
         assert_eq!(
             nid_uid.cbSize,
             std::mem::size_of::<NOTIFYICONDATAW>() as u32
         );
         assert_eq!(nid_uid.dwState.0, 0);
         assert_eq!(nid_uid.uFlags.0 & NIF_GUID.0, 0);
-        assert_eq!(nid_uid.uID, FALLBACK_ICON_UID);
+        assert_eq!(nid_uid.uID, FALLBACK_ICON_UID_BASE);
         assert_eq!(nid_uid.guidItem, GUID::zeroed());
+
+        // Second slot gets distinct fixed GUID and distinct callback message
+        let slot1 = TrayIconSlot::new(1);
+        let nid1 = build_slot_notify_data(HWND::default(), &slot1, None, Some("BXv2: 88%"));
+        assert_ne!(nid1.guidItem, TRAY_ICON_GUIDS[0]);
+        assert_eq!(nid1.uCallbackMessage, WM_TRAY_ICON_BASE + 1);
+
+        // Sleeping filter hides sleeping devices when `show_sleeping == false`
+        let devs = vec![
+            dev(
+                "k1",
+                "Pulsar TenZ 2.0 Mini Misty Blue",
+                Some(85),
+                false,
+                true,
+            ),
+            dev("k2", "WLmouse Beast X V2", Some(62), false, false),
+        ];
+        assert_eq!(select_displayed_devices(&devs, true).len(), 2);
+        let active_only = select_displayed_devices(&devs, false);
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].key, "k1");
+
+        let slots = build_widget_slots(&devs, true, Lang::Zh);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].short_name, "TenZ");
+        assert_eq!(slots[1].short_name, "BXv2");
+
+        // Taskbar order MUST stay stable when device 0 enters sleep (never swaps left/right).
+        let mut flipped = devs.clone();
+        flipped[0].online = false;
+        flipped[0].sleeping = true;
+        flipped[1].online = true;
+        flipped[1].sleeping = false;
+        let stable_slots = build_widget_slots(&flipped, true, Lang::Zh);
+        assert_eq!(stable_slots.len(), 2);
+        assert_eq!(stable_slots[0].device_key, "k1");
+        assert_eq!(stable_slots[1].device_key, "k2");
+    }
+
+    #[test]
+    fn routes_cross_device_and_shared_pid_writes_by_exact_hid_path_and_guards_flyout_close() {
+        // Two mice sharing the exact same Pulsar 8K dongle `(VID, PID)` plus a Scyrox V8s dongle.
+        let colls = vec![
+            HidCollection {
+                path: r"\\?\hid#vid_3710&pid_5504&mi_01#dongle_a".into(),
+                vid: 0x3710,
+                pid: 0x5504,
+                usage_page: 0xFF02,
+                usage: 0x0002,
+                input_len: 17,
+                output_len: 17,
+                feature_len: 0,
+                interface: Some(1),
+                manufacturer: String::new(),
+                product: String::new(),
+                version_number: 0,
+            },
+            HidCollection {
+                path: r"\\?\hid#vid_3710&pid_5504&mi_01#dongle_b".into(),
+                vid: 0x3710,
+                pid: 0x5504,
+                usage_page: 0xFF02,
+                usage: 0x0002,
+                input_len: 17,
+                output_len: 17,
+                feature_len: 0,
+                interface: Some(1),
+                manufacturer: String::new(),
+                product: String::new(),
+                version_number: 0,
+            },
+            HidCollection {
+                path: r"\\?\hid#vid_395a&pid_000e&mi_01#v8s".into(),
+                vid: 0x395A,
+                pid: 0x000E,
+                usage_page: 0xFF00,
+                usage: 0x0002,
+                input_len: 64,
+                output_len: 64,
+                feature_len: 0,
+                interface: Some(1),
+                manufacturer: String::new(),
+                product: String::new(),
+                version_number: 0,
+            },
+        ];
+
+        // Exact `hid_path` routes specifically to Dongle B even though Dongle A has identical VID/PID.
+        let (c_b, spec_b) = select_write_collection(
+            &colls,
+            &[],
+            "addr_bbbbbb",
+            Some(r"\\?\hid#vid_3710&pid_5504&mi_01#dongle_b"),
+            (0x3710, 0x5504),
+            ConnectionMode::Wireless,
+            &[(0x3710, 0x5504)],
+        )
+        .expect("must match Dongle B");
+        assert_eq!(c_b.path, r"\\?\hid#vid_3710&pid_5504&mi_01#dongle_b");
+        assert_eq!(spec_b.protocol, ProtocolKind::Compx17);
+
+        // Cross-brand Scyrox V8s routes independently to Scyrox64 collection.
+        let (c_s, spec_s) = select_write_collection(
+            &colls,
+            &[],
+            "395a_000e",
+            Some(r"\\?\hid#vid_395a&pid_000e&mi_01#v8s"),
+            (0x395A, 0x000E),
+            ConnectionMode::Wireless,
+            &[],
+        )
+        .expect("must match Scyrox V8s");
+        assert_eq!(c_s.path, r"\\?\hid#vid_395a&pid_000e&mi_01#v8s");
+        assert_eq!(spec_s.protocol, ProtocolKind::Scyrox64);
+
+        // Stale `WM_FLYOUT_CLOSED` from a destroyed Flyout A must NEVER clear newly opened Flyout B.
+        let hwnd_a = HWND(0x1111 as *mut c_void);
+        let hwnd_b = HWND(0x2222 as *mut c_void);
+        assert!(!should_clear_flyout_on_closed(
+            Some(hwnd_b),
+            hwnd_a.0 as isize
+        ));
+        assert!(should_clear_flyout_on_closed(
+            Some(hwnd_b),
+            hwnd_b.0 as isize
+        ));
+        assert!(!should_clear_flyout_on_closed(None, hwnd_a.0 as isize));
     }
 
     #[test]

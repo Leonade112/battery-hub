@@ -18,20 +18,22 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    ETO_CLIPPED, EndPaint, ExtTextOutW, FF_SWISS, FW_MEDIUM, FW_REGULAR, FW_SEMIBOLD, FillRect,
-    GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, HDC, HGDIOBJ, InvalidateRect, LineTo,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx, OUT_TT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, RoundRect, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, TEXTMETRICW, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
+    BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateSolidBrush, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, ETO_CLIPPED, EndPaint, ExtTextOutW, FF_SWISS, FW_MEDIUM, FW_REGULAR,
+    FW_SEMIBOLD, FillRect, GdiAlphaBlend, GdiFlush, GetMonitorInfoW, GetTextExtentPoint32W,
+    GetTextMetricsW, HDC, HGDIOBJ, HRGN, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MoveToEx, OUT_TT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
+    SRCCOPY, ScreenToClient, SelectClipRgn, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegOpenKeyExW,
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -40,15 +42,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW, DestroyWindow,
-    ES_AUTOHSCROLL, ES_CENTER, ES_NUMBER, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos,
-    GetWindowLongPtrW, GetWindowTextW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsChild, IsWindow,
-    KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_GETDLGCODE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    ES_AUTOHSCROLL, ES_CENTER, ES_NUMBER, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IsChild, IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -57,7 +60,8 @@ use crate::protocol::{
     DriverInfo, WriteCaps, WriteParam, align_dpi_for_device, step_dpi_for_device,
 };
 use crate::registry::{ConnectionMode, ProtocolKind, SensorKind};
-use crate::widget_render::scale_px;
+use crate::settings::{DisplayMode, WidgetSize};
+use crate::widget_render::{rasterize_fluent_gear_icon, render_toggle_switch_bgra, scale_px};
 
 /// Anti-reopen debounce window (ms) between `WA_INACTIVE` close and the triggering taskbar click.
 pub const REOPEN_DEBOUNCE_MS: u64 = 180;
@@ -74,6 +78,7 @@ const PARAM_VAL_H: i32 = 19;
 const PARAM_ROW_GAP: i32 = 4;
 const PARAM_ROW_STRIDE: i32 = PARAM_KEY_H + PARAM_KEY_VAL_GAP + PARAM_VAL_H + PARAM_ROW_GAP;
 const FOOTER_H: i32 = 40;
+const SETTINGS_FOOTER_H: i32 = 30;
 const FOOTER_BTN_H: i32 = 26;
 const DRAWER_TOP_GAP: i32 = 2;
 const DRAWER_BOT_GAP: i32 = 6;
@@ -107,6 +112,7 @@ pub const WM_FLYOUT_CLOSED: u32 = WM_APP + 7;
 pub const WM_FLYOUT_TOGGLE_LANG: u32 = WM_APP + 8;
 pub const WM_FLYOUT_WRITE: u32 = WM_APP + 9;
 const WM_FLYOUT_SUBMIT_DPI: u32 = WM_APP + 10;
+pub const WM_FLYOUT_PREF_CHANGE: u32 = WM_APP + 13;
 const TIMER_FEEDBACK_ID: usize = 9001;
 const TIMER_DPI_REPEAT_ID: usize = 9002;
 const TIMER_DPI_DEBOUNCE_ID: usize = 9003;
@@ -134,6 +140,36 @@ struct ExpandedSection {
     kind: ParamKind,
 }
 
+/// Active page rendered inside the single-window Win11 Fluent Flyout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlyoutView {
+    #[default]
+    Devices,
+    Settings,
+}
+
+/// Snapshot of user preferences displayed & edited inside the Flyout Settings view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlyoutPrefs {
+    pub display_mode: DisplayMode,
+    pub widget_size: WidgetSize,
+    pub poll_interval_mins: u32,
+    pub language: Lang,
+    pub show_sleeping: bool,
+    pub autostart: bool,
+}
+
+/// Preference mutation emitted from the Flyout Settings view back to `TrayApp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefAction {
+    DisplayMode(DisplayMode),
+    WidgetSize(WidgetSize),
+    PollInterval(u32),
+    Language(Lang),
+    ToggleShowSleeping,
+    ToggleAutostart,
+}
+
 /// One clickable hit target inside the flyout client area (rebuilt on paint/layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitAction {
@@ -141,6 +177,8 @@ enum HitAction {
     Write(usize, WriteParam),
     DpiStep(usize, i32),
     DpiSubmit(usize),
+    SwitchView(FlyoutView),
+    Pref(PrefAction),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -153,6 +191,10 @@ struct HitBox {
 #[derive(Clone, Debug)]
 pub struct PendingWrite {
     pub device_key: String,
+    /// Exact Windows HID collection path observed for this mouse (1-to-1 routing across shared PIDs).
+    pub hid_path: Option<String>,
+    pub vid_pid: (u16, u16),
+    pub connection: ConnectionMode,
     pub param: WriteParam,
     /// Snapshot of the open card's `DriverInfo` so the worker skips a redundant pre-write HID read.
     pub driver_hint: Option<DriverInfo>,
@@ -234,11 +276,16 @@ pub enum BadgeTone {
 #[derive(Clone, Debug)]
 pub struct FlyoutCard {
     pub device_key: String,
+    /// Exact Windows HID collection path for 1-to-1 multi-device write routing.
+    pub hid_path: Option<String>,
+    pub vid_pid: (u16, u16),
     pub name: String,
     pub percent: Option<u8>,
     pub voltage_mv: Option<u16>,
     pub charging: bool,
     pub online: bool,
+    /// True while a one-shot background probe is fetching live `DriverInfo` right after 0ms open.
+    pub loading_driver: bool,
     pub connection: ConnectionMode,
     pub protocol: ProtocolKind,
     pub driver: Option<DriverInfo>,
@@ -468,7 +515,9 @@ fn is_param_editable(card: &FlyoutCard, kind: ParamKind) -> bool {
         return false;
     };
     match kind {
-        ParamKind::Dpi => info.active_dpi.is_some() && info.active_dpi_stage.is_some(),
+        ParamKind::Dpi => {
+            card.caps.can_edit_dpi && info.active_dpi.is_some() && info.active_dpi_stage.is_some()
+        }
         ParamKind::Polling => !card.caps.polling_rates.is_empty(),
         ParamKind::Lod => !card.caps.lod_tenths_mm.is_empty(),
         ParamKind::Sleep => !card.caps.sleep_secs.is_empty(),
@@ -559,28 +608,161 @@ fn card_logical_height(
     CARD_HEADER_H + 22 + (rows.len() as i32) * PARAM_ROW_STRIDE - PARAM_ROW_GAP + extra
 }
 
-fn compute_flyout_size(
+// Logical vertical spacing constants for the built-in Settings view card.
+const SETTINGS_HEADER_H: i32 = 26;
+const SETTINGS_SEC_LABEL_H: i32 = 16;
+const SETTINGS_SEC_LABEL_GAP: i32 = 6;
+const SETTINGS_SEC_GAP: i32 = 12;
+const SETTINGS_SEC_H: i32 = SETTINGS_SEC_LABEL_H + SETTINGS_SEC_LABEL_GAP + PILL_H;
+const SETTINGS_TOGGLE_ROW_H: i32 = 34;
+const SETTINGS_TOGGLE_ROW_GAP: i32 = 2;
+const SETTINGS_TOGGLE_W: i32 = 36;
+const SETTINGS_TOGGLE_H: i32 = 18;
+
+const fn footer_logical_height(view: FlyoutView) -> i32 {
+    match view {
+        FlyoutView::Devices => FOOTER_H,
+        FlyoutView::Settings => SETTINGS_FOOTER_H,
+    }
+}
+
+/// Constant Settings card height regardless of `display_mode` so toggling `TaskbarWidget` <->
+/// `TrayIconOnly` keeps the Widget Size row in place (softly disabled) without jumping the cursor.
+const fn settings_card_logical_height() -> i32 {
+    // top pad (12) + header (26) + gap (10) + divider (1) + gap (12)
+    // + 4 segmented pill sections (4 * 48 + 3 * 12)
+    // + divider gap (12) + divider (1) + gap (8)
+    // + 2 Win11 toggle switch rows (2 * 34 + 2) + bottom pad (10)
+    12 + SETTINGS_HEADER_H
+        + 10
+        + 1
+        + 12
+        + 4 * SETTINGS_SEC_H
+        + 3 * SETTINGS_SEC_GAP
+        + 12
+        + 1
+        + 8
+        + 2 * SETTINGS_TOGGLE_ROW_H
+        + SETTINGS_TOGGLE_ROW_GAP
+        + 10
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlyoutMetrics {
+    width: i32,
+    height: i32,
+    viewport_height: i32,
+    max_scroll: i32,
+}
+
+fn compute_flyout_metrics_for_view(
+    view: FlyoutView,
+    cards: &[FlyoutCard],
+    expanded: Option<ExpandedSection>,
+    _prefs: FlyoutPrefs,
+    work: RECT,
+    dpi: u32,
+    lang: Lang,
+) -> FlyoutMetrics {
+    let s = |v: i32| scale_px(v, dpi);
+    let footer_h = s(footer_logical_height(view));
+    let content_logical_h = match view {
+        FlyoutView::Settings => 12 + settings_card_logical_height() + 10,
+        FlyoutView::Devices => {
+            if cards.is_empty() {
+                // top 12 + empty card 68 + bottom gap 10
+                12 + 68 + 10
+            } else {
+                let cards_sum: i32 = cards
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, c)| card_logical_height(c, idx, expanded, lang))
+                    .sum();
+                let gaps = (cards.len().saturating_sub(1) as i32) * 8;
+                12 + cards_sum + gaps + 10
+            }
+        }
+    };
+    let content_h = s(content_logical_h.max(80));
+    let work_h = (work.bottom - work.top).max(s(220));
+    let max_win_h = (work_h - s(24)).clamp(s(160), s(760));
+    let min_win_h = s(120).min(max_win_h);
+    let height = (content_h + footer_h).clamp(min_win_h, max_win_h);
+    let viewport_height = (height - footer_h).max(1);
+    let max_scroll = (content_h - viewport_height).max(0);
+    FlyoutMetrics {
+        width: s(FLYOUT_LOGICAL_WIDTH),
+        height,
+        viewport_height,
+        max_scroll,
+    }
+}
+
+#[cfg(test)]
+fn compute_flyout_metrics(
+    cards: &[FlyoutCard],
+    expanded: Option<ExpandedSection>,
+    work: RECT,
+    dpi: u32,
+    lang: Lang,
+) -> FlyoutMetrics {
+    let default_prefs = FlyoutPrefs {
+        display_mode: DisplayMode::TaskbarWidget,
+        widget_size: WidgetSize::Standard,
+        poll_interval_mins: 10,
+        language: lang,
+        show_sleeping: true,
+        autostart: false,
+    };
+    compute_flyout_metrics_for_view(
+        FlyoutView::Devices,
+        cards,
+        expanded,
+        default_prefs,
+        work,
+        dpi,
+        lang,
+    )
+}
+
+/// Computes the vertical span `(row_top, drawer_bottom)` of `expanded` in un-scrolled content
+/// coordinates so opening an accordion near the bottom can smoothly scroll it into view.
+fn locate_expanded_drawer_span(
     cards: &[FlyoutCard],
     expanded: Option<ExpandedSection>,
     dpi: u32,
     lang: Lang,
-) -> (i32, i32) {
-    let logical_h = if cards.is_empty() {
-        // top 12 + empty card 68 + gap 10 + footer 40
-        12 + 68 + 10 + FOOTER_H
-    } else {
-        let cards_sum: i32 = cards
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| card_logical_height(c, idx, expanded, lang))
-            .sum();
-        let gaps = (cards.len().saturating_sub(1) as i32) * 8;
-        12 + cards_sum + gaps + 10 + FOOTER_H
-    };
-    (
-        scale_px(FLYOUT_LOGICAL_WIDTH, dpi),
-        scale_px(logical_h.clamp(120, 720), dpi),
-    )
+) -> Option<(i32, i32)> {
+    let ex = expanded?;
+    let card = cards.get(ex.card_idx)?;
+    if !is_param_editable(card, ex.kind) {
+        return None;
+    }
+    let s = |v: i32| scale_px(v, dpi);
+    let mut y = s(12);
+    for (idx, c) in cards.iter().enumerate() {
+        let ch = s(card_logical_height(c, idx, expanded, lang));
+        if idx == ex.card_idx {
+            let bar_h = s(5).max(4);
+            let mut cy = y + s(12) + s(24) + s(22) + s(8) + bar_h + s(10) + s(11);
+            let items = c.driver.as_ref().map(|d| build_param_items(d, lang))?;
+            let rows = layout_param_rows(items);
+            let row_stride = s(PARAM_ROW_STRIDE);
+            for row in rows {
+                let row_top = cy;
+                let has_kind =
+                    row.left.0 == ex.kind || row.right.as_ref().is_some_and(|r| r.0 == ex.kind);
+                cy += row_stride;
+                if has_kind {
+                    let dh = s(drawer_logical_height(c, ex.kind));
+                    return Some((row_top, cy + dh));
+                }
+            }
+            return None;
+        }
+        y += ch + s(8);
+    }
+    None
 }
 
 #[inline]
@@ -596,6 +778,7 @@ struct FlyoutTheme {
     divider: COLORREF,
     text_primary: COLORREF,
     text_secondary: COLORREF,
+    text_disabled: COLORREF,
     accent_blue: COLORREF,
     accent_green: COLORREF,
     accent_red: COLORREF,
@@ -611,6 +794,8 @@ struct FlyoutTheme {
     drawer_bg: COLORREF,
     pill_bg: COLORREF,
     pill_hover_bg: COLORREF,
+    pill_disabled_bg: COLORREF,
+    pill_disabled_active_bg: COLORREF,
     pill_active_fg: COLORREF,
     edit_bg: COLORREF,
     edit_border: COLORREF,
@@ -627,6 +812,7 @@ fn flyout_theme(light: bool) -> FlyoutTheme {
             divider: rgb(0xEE, 0xEE, 0xEE),
             text_primary: rgb(0x1B, 0x1B, 0x1B),
             text_secondary: rgb(0x66, 0x66, 0x66),
+            text_disabled: rgb(0xA4, 0xA4, 0xA4),
             accent_blue: rgb(0x00, 0x67, 0xC0),
             accent_green: rgb(0x10, 0x7C, 0x10),
             accent_red: rgb(0xD1, 0x34, 0x38),
@@ -642,6 +828,8 @@ fn flyout_theme(light: bool) -> FlyoutTheme {
             drawer_bg: rgb(0xF6, 0xF7, 0xF9),
             pill_bg: rgb(0xEC, 0xEF, 0xF4),
             pill_hover_bg: rgb(0xE0, 0xE5, 0xEE),
+            pill_disabled_bg: rgb(0xF6, 0xF7, 0xF9),
+            pill_disabled_active_bg: rgb(0xEB, 0xEE, 0xF3),
             pill_active_fg: rgb(0xFF, 0xFF, 0xFF),
             edit_bg: rgb(0xFF, 0xFF, 0xFF),
             edit_border: rgb(0xDC, 0xE1, 0xE8),
@@ -656,6 +844,7 @@ fn flyout_theme(light: bool) -> FlyoutTheme {
             divider: rgb(0x36, 0x36, 0x36),
             text_primary: rgb(0xF3, 0xF3, 0xF3),
             text_secondary: rgb(0xA6, 0xA6, 0xA6),
+            text_disabled: rgb(0x6C, 0x6C, 0x6C),
             accent_blue: rgb(0x4C, 0xC2, 0xFF),
             accent_green: rgb(0x28, 0xA7, 0x45),
             accent_red: rgb(0xEB, 0x57, 0x57),
@@ -671,6 +860,8 @@ fn flyout_theme(light: bool) -> FlyoutTheme {
             drawer_bg: rgb(0x23, 0x23, 0x23),
             pill_bg: rgb(0x32, 0x32, 0x32),
             pill_hover_bg: rgb(0x3E, 0x3E, 0x3E),
+            pill_disabled_bg: rgb(0x2E, 0x2E, 0x2E),
+            pill_disabled_active_bg: rgb(0x38, 0x38, 0x38),
             pill_active_fg: rgb(0x14, 0x14, 0x14),
             edit_bg: rgb(0x1E, 0x1E, 0x1E),
             edit_border: rgb(0x42, 0x42, 0x42),
@@ -685,12 +876,17 @@ struct FlyoutState {
     dpi: u32,
     light: bool,
     lang: Lang,
+    view: FlyoutView,
+    prefs: FlyoutPrefs,
+    pending_prefs: Vec<PrefAction>,
     cards: Vec<FlyoutCard>,
     updated_hhmm: String,
     refresh_btn_rect: RECT,
     refresh_hovered: bool,
     lang_btn_rect: RECT,
     lang_hovered: bool,
+    settings_btn_rect: RECT,
+    settings_hovered: bool,
     expanded: Option<ExpandedSection>,
     hit_boxes: Vec<HitBox>,
     hovered_action: Option<HitAction>,
@@ -704,7 +900,11 @@ struct FlyoutState {
     pending_write: Option<PendingWrite>,
     feedback: Option<WriteFeedback>,
     suppress_deactivate: bool,
+    deactivate_guard_until_ms: u64,
     mouse_tracked: bool,
+    scroll_y: i32,
+    max_scroll: i32,
+    viewport_h: i32,
 }
 
 /// Returns `true` for CJK ideographs and full-width CJK punctuation so they render in
@@ -993,6 +1193,118 @@ fn draw_checkmark(hdc: HDC, rc: RECT, color: COLORREF, dpi: u32) {
     }
 }
 
+/// Composites a top-down premultiplied BGRA pixel buffer onto `dst_hdc` using `GdiAlphaBlend`
+/// (`AC_SRC_ALPHA`), freeing the temporary DC and DIB section immediately before returning.
+fn blit_premul_bgra(dst_hdc: HDC, dst_x: i32, dst_y: i32, w: i32, h: i32, bgra: &[u32]) {
+    if w <= 0 || h <= 0 || bgra.len() < (w * h) as usize {
+        return;
+    }
+    unsafe {
+        let src_dc = OwnedDc(CreateCompatibleDC(Some(dst_hdc)));
+        if src_dc.0.0.is_null() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(src_dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            return;
+        };
+        let _bmp_guard = OwnedGdiObj(HGDIOBJ(bmp.0));
+        if bits.is_null() {
+            return;
+        }
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+        dst.copy_from_slice(&bgra[..(w * h) as usize]);
+        let _ = GdiFlush();
+
+        let old = SelectObject(src_dc.0, HGDIOBJ(bmp.0));
+        let bf = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = GdiAlphaBlend(dst_hdc, dst_x, dst_y, w, h, src_dc.0, 0, 0, w, h, bf);
+        SelectObject(src_dc.0, old);
+    }
+}
+
+/// Draws the Win11 `Segoe Fluent Icons` `\u{E713}` (fallback `Segoe MDL2 Assets`) Settings gear
+/// centered inside `rc` using 4x supersampling + 4x4 downsampling + premultiplied `GdiAlphaBlend`.
+fn draw_gear_icon(hdc: HDC, rc: RECT, fg: COLORREF, dpi: u32) {
+    let (gw, gh, alpha) = rasterize_fluent_gear_icon(13.0, 14, dpi);
+    if gw == 0 || gh == 0 {
+        return;
+    }
+    let r = fg.0 & 0xFF;
+    let g = (fg.0 >> 8) & 0xFF;
+    let b = (fg.0 >> 16) & 0xFF;
+    let bgra: Vec<u32> = alpha
+        .iter()
+        .map(|&a| {
+            let af = u32::from(a);
+            let pr = (r * af + 127) / 255;
+            let pg = (g * af + 127) / 255;
+            let pb = (b * af + 127) / 255;
+            (af << 24) | (pr << 16) | (pg << 8) | pb
+        })
+        .collect();
+    let dx = rc.left + ((rc.right - rc.left) - gw as i32) / 2;
+    let dy = rc.top + ((rc.bottom - rc.top) - gh as i32) / 2;
+    blit_premul_bgra(hdc, dx, dy, gw as i32, gh as i32, &bgra);
+}
+
+/// Draws a 4x supersampled Win11 native Fluent Toggle Switch composited via `GdiAlphaBlend`.
+fn draw_toggle_switch(hdc: HDC, rc: RECT, checked: bool, hovered: bool, light: bool) {
+    let w = (rc.right - rc.left).max(0) as usize;
+    let h = (rc.bottom - rc.top).max(0) as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let bgra = render_toggle_switch_bgra(w, h, checked, hovered, light);
+    blit_premul_bgra(hdc, rc.left, rc.top, w as i32, h as i32, &bgra);
+}
+
+/// Draws a soft-disabled borderless rounded pill (used for Widget Size in Tray-icon-only mode).
+fn draw_pill_disabled(
+    hdc: HDC,
+    fonts: &FontPair,
+    rc: RECT,
+    text: &str,
+    remembered_active: bool,
+    th: &FlyoutTheme,
+    dpi: u32,
+) {
+    let radius = scale_px(6, dpi).max(4);
+    let fill = if remembered_active {
+        th.pill_disabled_active_bg
+    } else {
+        th.pill_disabled_bg
+    };
+    draw_round_box(hdc, rc, radius, fill, fill);
+    draw_runs(
+        hdc,
+        fonts,
+        text,
+        rc,
+        th.text_disabled,
+        TextAlign::Center,
+        false,
+    );
+}
+
 /// Draws a borderless Win11 Fluent rounded pill button (subtle tinted fill when idle/hovered,
 /// solid Fluent accent blue when active).
 #[allow(clippy::too_many_arguments)]
@@ -1202,6 +1514,7 @@ fn locate_dpi_edit_rect(
     cards: &[FlyoutCard],
     expanded: Option<ExpandedSection>,
     win_w: i32,
+    scroll_y: i32,
     dpi: u32,
     lang: Lang,
 ) -> Option<RECT> {
@@ -1218,7 +1531,7 @@ fn locate_dpi_edit_rect(
     }
     let s = |v: i32| scale_px(v, dpi);
     let pad_x = s(12);
-    let mut y = s(12);
+    let mut y = s(12) - scroll_y;
     for (idx, c) in cards.iter().enumerate() {
         let ch = s(card_logical_height(c, idx, expanded, lang));
         if idx == card_idx {
@@ -1270,6 +1583,496 @@ fn locate_dpi_edit_rect(
         y += ch + s(8);
     }
     None
+}
+
+/// Pure, deterministic builder for ALL clickable hit boxes (`ToggleSection`, `Write`, `DpiStep`,
+/// `DpiSubmit`) and the DPI `EDIT` outer rect across any number of cards and any `scroll_y`.
+///
+/// Called synchronously from `open_flyout`, `relayout_flyout`, `handle_mouse_wheel`, and
+/// `paint_flyout` so mouse clicks never hit stale coordinates before `WM_PAINT` arrives.
+fn build_flyout_hit_boxes(
+    cards: &[FlyoutCard],
+    expanded: Option<ExpandedSection>,
+    win_w: i32,
+    footer_top: i32,
+    scroll_y: i32,
+    dpi: u32,
+    lang: Lang,
+) -> (Vec<HitBox>, Option<RECT>) {
+    let mut hit_boxes = Vec::new();
+    let mut latest_edit_rect: Option<RECT> = None;
+    let s = |v: i32| scale_px(v, dpi);
+    let pad_x = s(12);
+    let mut y = s(12) - scroll_y;
+
+    for (card_idx, card) in cards.iter().enumerate() {
+        let ch = s(card_logical_height(card, card_idx, expanded, lang));
+        if y + ch <= 0 || y >= footer_top {
+            y += ch + s(8);
+            continue;
+        }
+        if !card.online {
+            y += ch + s(8);
+            continue;
+        }
+        let items = card
+            .driver
+            .as_ref()
+            .map(|d| build_param_items(d, lang))
+            .unwrap_or_default();
+        if items.is_empty() {
+            y += ch + s(8);
+            continue;
+        }
+
+        let ix0 = pad_x + s(14);
+        let ix1 = win_w - pad_x - s(14);
+        let bar_h = s(5).max(4);
+        let mut cy = y + s(12) + s(24) + s(22) + s(8) + bar_h + s(10) + s(11);
+        let rows = layout_param_rows(items);
+        let col_gap = s(10);
+        let col_w = ((ix1 - ix0) - col_gap) / 2;
+        let val_bot_off = s(PARAM_KEY_H + PARAM_KEY_VAL_GAP + PARAM_VAL_H);
+        let row_stride = s(PARAM_ROW_STRIDE);
+
+        for row in rows {
+            let left_x1 = if row.full_width { ix1 } else { ix0 + col_w };
+            if is_param_editable(card, row.left.0) {
+                hit_boxes.push(HitBox {
+                    rect: RECT {
+                        left: ix0 - s(4),
+                        top: cy - s(1),
+                        right: left_x1 + s(4),
+                        bottom: cy + val_bot_off + s(2),
+                    },
+                    action: HitAction::ToggleSection(card_idx, row.left.0),
+                });
+            }
+
+            let mut expanded_in_row = if expanded
+                == Some(ExpandedSection {
+                    card_idx,
+                    kind: row.left.0,
+                })
+                && is_param_editable(card, row.left.0)
+            {
+                Some(row.left.0)
+            } else {
+                None
+            };
+
+            if let Some((rkind, _, _)) = row.right {
+                let rx0 = ix0 + col_w + col_gap;
+                if is_param_editable(card, rkind) {
+                    hit_boxes.push(HitBox {
+                        rect: RECT {
+                            left: rx0 - s(4),
+                            top: cy - s(1),
+                            right: ix1 + s(4),
+                            bottom: cy + val_bot_off + s(2),
+                        },
+                        action: HitAction::ToggleSection(card_idx, rkind),
+                    });
+                }
+                if expanded
+                    == Some(ExpandedSection {
+                        card_idx,
+                        kind: rkind,
+                    })
+                    && is_param_editable(card, rkind)
+                {
+                    expanded_in_row = Some(rkind);
+                }
+            }
+
+            cy += row_stride;
+
+            if let Some(ex_kind) = expanded_in_row
+                && let Some(info) = card.driver.as_ref()
+            {
+                let drawer_h = s(drawer_logical_height(card, ex_kind));
+                if drawer_h > 0 {
+                    let dx0 = ix0 + s(DRAWER_INSET_X);
+                    let dx1 = ix1 - s(DRAWER_INSET_X);
+                    let pill_h = s(PILL_H);
+                    let gap_x = s(PILL_GAP_X);
+                    let gap_y = s(PILL_GAP_Y);
+                    let mut py = cy + s(DRAWER_TOP_GAP) + s(DRAWER_PAD_TOP);
+
+                    match ex_kind {
+                        ParamKind::Polling => {
+                            let rects = split_row_rects(
+                                dx0,
+                                dx1,
+                                py,
+                                pill_h,
+                                card.caps.polling_rates.len(),
+                                gap_x,
+                            );
+                            for (&hz, rc) in card.caps.polling_rates.iter().zip(rects) {
+                                hit_boxes.push(HitBox {
+                                    rect: rc,
+                                    action: HitAction::Write(
+                                        card_idx,
+                                        WriteParam::PollingRateHz(hz),
+                                    ),
+                                });
+                            }
+                        }
+                        ParamKind::Lod => {
+                            let stops = &card.caps.lod_tenths_mm;
+                            if stops.len() > 6 {
+                                for (row_idx, slice) in
+                                    [&stops[..6], &stops[6..]].iter().enumerate()
+                                {
+                                    let row_y = py + (row_idx as i32) * (pill_h + gap_y);
+                                    let rects = split_row_rects(dx0, dx1, row_y, pill_h, 6, gap_x);
+                                    for (&t, &rc) in slice.iter().zip(rects.iter()) {
+                                        hit_boxes.push(HitBox {
+                                            rect: rc,
+                                            action: HitAction::Write(
+                                                card_idx,
+                                                WriteParam::LodTenthsMm(t),
+                                            ),
+                                        });
+                                    }
+                                }
+                            } else {
+                                let rects =
+                                    split_row_rects(dx0, dx1, py, pill_h, stops.len(), gap_x);
+                                for (&t, rc) in stops.iter().zip(rects) {
+                                    hit_boxes.push(HitBox {
+                                        rect: rc,
+                                        action: HitAction::Write(
+                                            card_idx,
+                                            WriteParam::LodTenthsMm(t),
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        ParamKind::Sleep => {
+                            let mut opts = card.caps.sleep_secs.clone();
+                            if let Some(c) = info.sleep_secs
+                                && !opts.contains(&c)
+                                && c >= 10
+                                && c.is_multiple_of(10)
+                            {
+                                opts.push(c);
+                                opts.sort_unstable();
+                            }
+                            let rects = split_row_rects(dx0, dx1, py, pill_h, opts.len(), gap_x);
+                            for (secs, rc) in opts.into_iter().zip(rects) {
+                                hit_boxes.push(HitBox {
+                                    rect: rc,
+                                    action: HitAction::Write(card_idx, WriteParam::SleepSecs(secs)),
+                                });
+                            }
+                        }
+                        ParamKind::Debounce => {
+                            let mut opts = card.caps.debounce_presets_ms.clone();
+                            if let Some(c) = info.debounce_ms
+                                && !opts.contains(&c)
+                                && c <= card.caps.debounce_max_ms
+                            {
+                                opts.push(c);
+                                opts.sort_unstable();
+                            }
+                            let rects = split_row_rects(dx0, dx1, py, pill_h, opts.len(), gap_x);
+                            for (ms, rc) in opts.into_iter().zip(rects) {
+                                hit_boxes.push(HitBox {
+                                    rect: rc,
+                                    action: HitAction::Write(card_idx, WriteParam::DebounceMs(ms)),
+                                });
+                            }
+                        }
+                        ParamKind::Sensor => {
+                            let mut params: Vec<WriteParam> = Vec::with_capacity(3);
+                            if card.caps.can_motion_sync {
+                                params.push(WriteParam::MotionSync(
+                                    !info.motion_sync.unwrap_or(false),
+                                ));
+                            }
+                            if card.caps.can_angle_snapping {
+                                params.push(WriteParam::AngleSnapping(
+                                    !info.angle_snapping.unwrap_or(false),
+                                ));
+                            }
+                            if card.caps.can_ripple_control {
+                                params.push(WriteParam::RippleControl(
+                                    !info.ripple_control.unwrap_or(false),
+                                ));
+                            }
+                            let rects = split_row_rects(dx0, dx1, py, pill_h, params.len(), gap_x);
+                            for (param, rc) in params.into_iter().zip(rects) {
+                                hit_boxes.push(HitBox {
+                                    rect: rc,
+                                    action: HitAction::Write(card_idx, param),
+                                });
+                            }
+                        }
+                        ParamKind::Dpi => {
+                            if let Some(stages) = info.dpi_stages.as_ref()
+                                && !stages.is_empty()
+                            {
+                                let per_row = if stages.len() <= 4 {
+                                    stages.len()
+                                } else {
+                                    stages.len().div_ceil(2)
+                                };
+                                for (row_idx, chunk) in stages.chunks(per_row).enumerate() {
+                                    let rects =
+                                        split_row_rects(dx0, dx1, py, pill_h, per_row, gap_x);
+                                    for (col_idx, (_, &rc)) in
+                                        chunk.iter().zip(rects.iter()).enumerate()
+                                    {
+                                        let stage_1based = (row_idx * per_row + col_idx + 1) as u8;
+                                        hit_boxes.push(HitBox {
+                                            rect: rc,
+                                            action: HitAction::Write(
+                                                card_idx,
+                                                WriteParam::ActiveDpiStage(stage_1based),
+                                            ),
+                                        });
+                                    }
+                                    py += pill_h + gap_y;
+                                }
+                            }
+
+                            let coarse_step = card.caps.dpi_button_step.max(10) as i32;
+                            let fine_step = card.caps.dpi_fine_step.map(|v| v as i32);
+                            let row_rects = dpi_adjust_row_rects(
+                                dx0,
+                                dx1,
+                                py,
+                                pill_h,
+                                fine_step.is_some(),
+                                dpi,
+                            );
+                            hit_boxes.push(HitBox {
+                                rect: row_rects.coarse_minus,
+                                action: HitAction::DpiStep(card_idx, -coarse_step),
+                            });
+                            if let (Some(rc), Some(fine)) = (row_rects.fine_minus, fine_step) {
+                                hit_boxes.push(HitBox {
+                                    rect: rc,
+                                    action: HitAction::DpiStep(card_idx, -fine),
+                                });
+                            }
+                            latest_edit_rect = Some(row_rects.edit);
+                            if let (Some(rc), Some(fine)) = (row_rects.fine_plus, fine_step) {
+                                hit_boxes.push(HitBox {
+                                    rect: rc,
+                                    action: HitAction::DpiStep(card_idx, fine),
+                                });
+                            }
+                            hit_boxes.push(HitBox {
+                                rect: row_rects.coarse_plus,
+                                action: HitAction::DpiStep(card_idx, coarse_step),
+                            });
+                            hit_boxes.push(HitBox {
+                                rect: row_rects.apply,
+                                action: HitAction::DpiSubmit(card_idx),
+                            });
+                        }
+                        ParamKind::Firmware => {}
+                    }
+                    cy += drawer_h;
+                }
+            }
+        }
+
+        y += ch + s(8);
+    }
+
+    hit_boxes.retain_mut(|hb| {
+        hb.rect.top = hb.rect.top.max(0);
+        hb.rect.bottom = hb.rect.bottom.min(footer_top);
+        hb.rect.bottom > hb.rect.top
+    });
+    let edit_visible = latest_edit_rect.filter(|rc| rc.top >= 0 && rc.bottom <= footer_top);
+    (hit_boxes, edit_visible)
+}
+
+const SETTINGS_BACK_PILL_W: i32 = 64;
+
+/// Pure, deterministic builder for ALL clickable hit boxes inside `FlyoutView::Settings`.
+/// Matches `paint_settings_view` 1-to-1 so clicks never hit stale coordinates before `WM_PAINT`.
+fn build_settings_hit_boxes(
+    prefs: FlyoutPrefs,
+    win_w: i32,
+    footer_top: i32,
+    scroll_y: i32,
+    dpi: u32,
+) -> Vec<HitBox> {
+    let mut hit_boxes = Vec::new();
+    let s = |v: i32| scale_px(v, dpi);
+    let pad_x = s(12);
+    let y = s(12) - scroll_y;
+    let ix0 = pad_x + s(14);
+    let ix1 = win_w - pad_x - s(14);
+    let mut cy = y + s(12);
+
+    // Header back pill (`[← 返回]` / `[← Back]`)
+    let header_h = s(SETTINGS_HEADER_H);
+    let back_h = s(FOOTER_BTN_H);
+    let back_top = cy + (header_h - back_h) / 2;
+    hit_boxes.push(HitBox {
+        rect: RECT {
+            left: ix0,
+            top: back_top,
+            right: ix0 + s(SETTINGS_BACK_PILL_W),
+            bottom: back_top + back_h,
+        },
+        action: HitAction::SwitchView(FlyoutView::Devices),
+    });
+
+    cy += header_h + s(10) + s(1) + s(12);
+
+    let label_h = s(SETTINGS_SEC_LABEL_H);
+    let label_gap = s(SETTINGS_SEC_LABEL_GAP);
+    let pill_h = s(PILL_H);
+    let gap_x = s(PILL_GAP_X);
+    let sec_gap = s(SETTINGS_SEC_GAP);
+
+    let mut push_row = |cy: &mut i32, actions: &[PrefAction]| {
+        let py = *cy + label_h + label_gap;
+        let rects = split_row_rects(ix0, ix1, py, pill_h, actions.len(), gap_x);
+        for (&act, rc) in actions.iter().zip(rects) {
+            hit_boxes.push(HitBox {
+                rect: rc,
+                action: HitAction::Pref(act),
+            });
+        }
+        *cy = py + pill_h + sec_gap;
+    };
+
+    // 1. Display Mode
+    push_row(
+        &mut cy,
+        &[
+            PrefAction::DisplayMode(DisplayMode::TaskbarWidget),
+            PrefAction::DisplayMode(DisplayMode::TrayIconOnly),
+        ],
+    );
+
+    // 2. Widget Size (stays in place at constant height; clickable only in TaskbarWidget mode)
+    if prefs.display_mode == DisplayMode::TaskbarWidget {
+        push_row(
+            &mut cy,
+            &[
+                PrefAction::WidgetSize(WidgetSize::Compact),
+                PrefAction::WidgetSize(WidgetSize::Standard),
+                PrefAction::WidgetSize(WidgetSize::Large),
+            ],
+        );
+    } else {
+        cy += label_h + label_gap + pill_h + sec_gap;
+    }
+
+    // 3. Polling Interval
+    push_row(
+        &mut cy,
+        &[
+            PrefAction::PollInterval(5),
+            PrefAction::PollInterval(10),
+            PrefAction::PollInterval(15),
+        ],
+    );
+
+    // 4. Language (last segmented pill section -> divider -> 2 Win11 toggle rows)
+    let py_lang = cy + label_h + label_gap;
+    let lang_rects = split_row_rects(ix0, ix1, py_lang, pill_h, 2, gap_x);
+    for (&act, rc) in [
+        PrefAction::Language(Lang::Zh),
+        PrefAction::Language(Lang::En),
+    ]
+    .iter()
+    .zip(lang_rects)
+    {
+        hit_boxes.push(HitBox {
+            rect: rc,
+            action: HitAction::Pref(act),
+        });
+    }
+    cy = py_lang + pill_h + s(12) + s(1) + s(8);
+
+    // 5. Two full-width Win11 native Toggle Switch rows
+    let row_h = s(SETTINGS_TOGGLE_ROW_H);
+    let row_gap = s(SETTINGS_TOGGLE_ROW_GAP);
+    for (idx, act) in [PrefAction::ToggleShowSleeping, PrefAction::ToggleAutostart]
+        .into_iter()
+        .enumerate()
+    {
+        let top = cy + (idx as i32) * (row_h + row_gap);
+        hit_boxes.push(HitBox {
+            rect: RECT {
+                left: ix0 - s(4),
+                top,
+                right: ix1 + s(4),
+                bottom: top + row_h,
+            },
+            action: HitAction::Pref(act),
+        });
+    }
+
+    hit_boxes.retain_mut(|hb| {
+        hb.rect.top = hb.rect.top.max(0);
+        hb.rect.bottom = hb.rect.bottom.min(footer_top);
+        hb.rect.bottom > hb.rect.top
+    });
+    hit_boxes
+}
+
+fn hit_test_boxes(hit_boxes: &[HitBox], x: i32, y: i32) -> Option<HitBox> {
+    hit_boxes
+        .iter()
+        .rev()
+        .find(|hb| pt_in_rect(hb.rect, x, y))
+        .copied()
+}
+
+fn sync_state_hit_boxes(st: &mut FlyoutState, win_w: i32) {
+    match st.view {
+        FlyoutView::Devices => {
+            let (boxes, edit_rc) = build_flyout_hit_boxes(
+                &st.cards,
+                st.expanded,
+                win_w,
+                st.viewport_h,
+                st.scroll_y,
+                st.dpi,
+                st.lang,
+            );
+            st.hit_boxes = boxes;
+            st.dpi_edit_rect = edit_rc;
+        }
+        FlyoutView::Settings => {
+            st.hit_boxes =
+                build_settings_hit_boxes(st.prefs, win_w, st.viewport_h, st.scroll_y, st.dpi);
+            st.dpi_edit_rect = None;
+        }
+    }
+}
+
+/// Remaps an active `ExpandedSection` when `cards` refreshes or reorders (e.g., when a sleeping
+/// mouse wakes up asynchronously) by matching the mouse's `device_key`.
+fn remap_expanded_after_cards_update(
+    old_cards: &[FlyoutCard],
+    new_cards: &[FlyoutCard],
+    old_expanded: Option<ExpandedSection>,
+) -> Option<ExpandedSection> {
+    let ex = old_expanded?;
+    let key = old_cards.get(ex.card_idx)?.device_key.as_str();
+    let new_idx = new_cards.iter().position(|c| c.device_key == key)?;
+    if is_param_editable(&new_cards[new_idx], ex.kind) {
+        Some(ExpandedSection {
+            card_idx: new_idx,
+            kind: ex.kind,
+        })
+    } else {
+        None
+    }
 }
 
 /// Renders the inline accordion drawer for `kind` directly under the active grid row,
@@ -1678,6 +2481,12 @@ unsafe extern "system" fn dpi_edit_subclass_proc(
                 return LRESULT(0);
             }
         }
+        WM_MOUSEWHEEL if !parent.0.is_null() => {
+            unsafe {
+                let _ = SendMessageW(parent, WM_MOUSEWHEEL, Some(wparam), Some(lparam));
+            }
+            return LRESULT(0);
+        }
         _ => {}
     }
 
@@ -1708,6 +2517,10 @@ fn set_dpi_edit_text(edit_hwnd: HWND, dpi_val: u32) {
 /// Ensures the dynamic child `EDIT` control exists ONLY when the DPI drawer is open,
 /// matches the current theme & DPI scale, and is positioned accurately inside `edit_outer_rc`.
 fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focus_edit: bool) {
+    if st.view != FlyoutView::Devices {
+        destroy_dpi_edit(st);
+        return;
+    }
     let Some(ExpandedSection {
         card_idx,
         kind: ParamKind::Dpi,
@@ -1717,12 +2530,16 @@ fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focu
         return;
     };
 
-    let (fw, _) = compute_flyout_size(&st.cards, st.expanded, st.dpi, st.lang);
-    let Some(outer_rc) = locate_dpi_edit_rect(&st.cards, st.expanded, fw, st.dpi, st.lang) else {
+    let fw = scale_px(FLYOUT_LOGICAL_WIDTH, st.dpi);
+    let Some(outer_rc) =
+        locate_dpi_edit_rect(&st.cards, st.expanded, fw, st.scroll_y, st.dpi, st.lang)
+    else {
         destroy_dpi_edit(st);
         return;
     };
-    st.dpi_edit_rect = Some(outer_rc);
+    let footer_top = st.viewport_h;
+    let visible = outer_rc.top >= 0 && outer_rc.bottom <= footer_top;
+    st.dpi_edit_rect = if visible { Some(outer_rc) } else { None };
 
     let s = |v: i32| scale_px(v, st.dpi);
     let font_px = s(EDIT_LATIN_PX);
@@ -1734,7 +2551,7 @@ fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focu
 
     if need_create {
         destroy_dpi_edit(st);
-        st.dpi_edit_rect = Some(outer_rc);
+        st.dpi_edit_rect = if visible { Some(outer_rc) } else { None };
         let th = flyout_theme(st.light);
         let font = make_cleartype_font(w!("Segoe UI Variable Text"), font_px, FW_MEDIUM.0 as i32);
         let tm = measure_font_metrics(font.0);
@@ -1745,8 +2562,10 @@ fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focu
                 .map(HINSTANCE::from)
                 .unwrap_or_default()
         };
-        let style =
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL) as u32);
+        let mut style = WS_CHILD | WINDOW_STYLE((ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL) as u32);
+        if visible {
+            style |= WS_VISIBLE;
+        }
         let created = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -1807,7 +2626,7 @@ fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focu
         {
             set_dpi_edit_text(edit_hwnd, active_dpi);
         }
-        if focus_edit {
+        if focus_edit && visible {
             st.suppress_deactivate = true;
             unsafe {
                 let _ = SetFocus(Some(edit_hwnd));
@@ -1821,9 +2640,7 @@ fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focu
         let (inner_x, inner_y, inner_w, inner_h) =
             compute_dpi_edit_inner_rect(outer_rc, &tm, st.dpi);
         host.bg_brush = OwnedGdiObj(HGDIOBJ(unsafe { CreateSolidBrush(th.edit_bg).0 }));
-        unsafe {
-            let _ = MoveWindow(host.hwnd, inner_x, inner_y, inner_w, inner_h, true);
-        }
+        let edit_hwnd = host.hwnd;
         if reset_text
             && let Some(active_dpi) = st
                 .cards
@@ -1831,12 +2648,36 @@ fn sync_dpi_edit(parent_hwnd: HWND, st: &mut FlyoutState, reset_text: bool, focu
                 .and_then(|c| c.driver.as_ref())
                 .and_then(|d| d.active_dpi)
         {
-            set_dpi_edit_text(host.hwnd, active_dpi);
+            set_dpi_edit_text(edit_hwnd, active_dpi);
+        }
+        if visible {
+            unsafe {
+                let _ = MoveWindow(edit_hwnd, inner_x, inner_y, inner_w, inner_h, true);
+                let _ = ShowWindow(edit_hwnd, SW_SHOWNA);
+            }
+        } else {
+            if st.dpi_edit_focused {
+                st.dpi_edit_focused = false;
+                st.suppress_deactivate = true;
+                unsafe {
+                    let _ = SetFocus(Some(parent_hwnd));
+                }
+                st.suppress_deactivate = false;
+            }
+            unsafe {
+                let _ = ShowWindow(edit_hwnd, SW_HIDE);
+            }
         }
     }
 }
 
-fn relayout_flyout(hwnd: HWND, st: &mut FlyoutState, reset_edit_text: bool, focus_edit: bool) {
+fn relayout_flyout(
+    hwnd: HWND,
+    st: &mut FlyoutState,
+    reset_edit_text: bool,
+    focus_edit: bool,
+    ensure_expanded_visible: bool,
+) {
     // Collapse if the expanded card/param is no longer editable.
     if let Some(ex) = st.expanded
         && st
@@ -1847,17 +2688,81 @@ fn relayout_flyout(hwnd: HWND, st: &mut FlyoutState, reset_edit_text: bool, focu
         st.expanded = None;
     }
 
-    let (fw, fh) = compute_flyout_size(&st.cards, st.expanded, st.dpi, st.lang);
     let work = work_area_for_anchor(st.anchor);
-    let (fx, fy) = compute_flyout_position(st.anchor, work, fw, fh, st.dpi);
+    let metrics = compute_flyout_metrics_for_view(
+        st.view,
+        &st.cards,
+        st.expanded,
+        st.prefs,
+        work,
+        st.dpi,
+        st.lang,
+    );
+    st.max_scroll = metrics.max_scroll;
+    st.viewport_h = metrics.viewport_height;
+    if st.view == FlyoutView::Devices
+        && ensure_expanded_visible
+        && let Some((row_top, drawer_bot)) =
+            locate_expanded_drawer_span(&st.cards, st.expanded, st.dpi, st.lang)
+    {
+        let pad = scale_px(8, st.dpi);
+        if drawer_bot - st.scroll_y > metrics.viewport_height {
+            st.scroll_y = drawer_bot - metrics.viewport_height + pad;
+        }
+        if row_top - st.scroll_y < pad {
+            st.scroll_y = row_top - pad;
+        }
+    }
+    st.scroll_y = st.scroll_y.clamp(0, st.max_scroll);
+
+    let (fx, fy) = compute_flyout_position(st.anchor, work, metrics.width, metrics.height, st.dpi);
     st.suppress_deactivate = true;
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), fx, fy, fw, fh, SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            fx,
+            fy,
+            metrics.width,
+            metrics.height,
+            SWP_NOACTIVATE,
+        );
     }
+    sync_state_hit_boxes(st, metrics.width);
     sync_dpi_edit(hwnd, st, reset_edit_text, focus_edit);
     st.suppress_deactivate = false;
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn handle_mouse_wheel(hwnd: HWND, st: &mut FlyoutState, wparam: WPARAM) {
+    if st.max_scroll <= 0 {
+        return;
+    }
+    let delta = ((wparam.0 >> 16) as u16) as i16;
+    if delta == 0 {
+        return;
+    }
+    let step = scale_px(48, st.dpi).max(16);
+    let raw = -(i32::from(delta) * step) / 120;
+    let offset = if raw == 0 {
+        if delta > 0 { -1 } else { 1 }
+    } else {
+        raw
+    };
+    let next = (st.scroll_y + offset).clamp(0, st.max_scroll);
+    if next != st.scroll_y {
+        cancel_dpi_hold(hwnd, st);
+        st.scroll_y = next;
+        st.hovered_action = None;
+        sync_state_hit_boxes(st, scale_px(FLYOUT_LOGICAL_WIDTH, st.dpi));
+        st.suppress_deactivate = true;
+        sync_dpi_edit(hwnd, st, false, false);
+        st.suppress_deactivate = false;
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -1901,6 +2806,9 @@ fn apply_dpi_step_preview(st: &mut FlyoutState, card_idx: usize, delta: i32) {
     let Some(card) = st.cards.get(card_idx) else {
         return;
     };
+    if !card.caps.can_edit_dpi {
+        return;
+    }
     let Some(info) = card.driver.as_ref() else {
         return;
     };
@@ -1977,13 +2885,21 @@ fn queue_write_param(hwnd: HWND, st: &mut FlyoutState, card_idx: usize, param: W
     });
     st.pending_write = Some(PendingWrite {
         device_key: card.device_key.clone(),
+        hid_path: card.hid_path.clone(),
+        vid_pid: card.vid_pid,
+        connection: card.connection,
         param,
         driver_hint: card.driver.clone(),
     });
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_FEEDBACK_ID);
         let _ = InvalidateRect(Some(hwnd), None, false);
-        let _ = PostMessageW(Some(st.owner_hwnd), WM_FLYOUT_WRITE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(
+            Some(st.owner_hwnd),
+            WM_FLYOUT_WRITE,
+            WPARAM(hwnd.0 as usize),
+            LPARAM(0),
+        );
     }
 }
 
@@ -1998,6 +2914,9 @@ fn submit_dpi_from_edit(hwnd: HWND, st: &mut FlyoutState, card_idx: usize) {
     let Some(card) = st.cards.get(card_idx) else {
         return;
     };
+    if !card.caps.can_edit_dpi {
+        return;
+    }
     let Some(info) = card.driver.as_ref() else {
         return;
     };
@@ -2021,7 +2940,7 @@ fn submit_dpi_from_edit(hwnd: HWND, st: &mut FlyoutState, card_idx: usize) {
         st.collapse_after_write = false;
         st.expanded = None;
         st.hovered_action = None;
-        relayout_flyout(hwnd, st, false, false);
+        relayout_flyout(hwnd, st, false, false, false);
         return;
     }
     st.collapse_after_write = true;
@@ -2034,6 +2953,393 @@ fn submit_dpi_from_edit(hwnd: HWND, st: &mut FlyoutState, card_idx: usize) {
             dpi: aligned,
         },
     );
+}
+
+/// Switches the flyout cleanly between `Devices` and `Settings` views in place.
+fn switch_state_view(hwnd: HWND, st: &mut FlyoutState, target: FlyoutView) {
+    if st.view == target {
+        return;
+    }
+    cancel_dpi_hold(hwnd, st);
+    cancel_dpi_debounce(hwnd, st);
+    st.scroll_y = 0;
+    st.hovered_action = None;
+    st.refresh_hovered = false;
+    st.lang_hovered = false;
+    st.settings_hovered = false;
+    if target == FlyoutView::Settings {
+        st.expanded = None;
+        destroy_dpi_edit(st);
+    }
+    st.view = target;
+    relayout_flyout(hwnd, st, false, false, false);
+}
+
+/// Applies a Settings view pill click optimistically so the UI responds in 0ms and resizes
+/// smoothly (e.g. hiding/showing Widget Size), while notifying `TrayApp` to persist & sync.
+fn apply_pref_click(hwnd: HWND, st: &mut FlyoutState, action: PrefAction) {
+    match action {
+        PrefAction::DisplayMode(m) => {
+            if st.prefs.display_mode == m {
+                return;
+            }
+            st.prefs.display_mode = m;
+            // Pre-arm deactivation guard before mode switch triggers SetParent/NIM_ADD/NIM_DELETE.
+            st.deactivate_guard_until_ms = unsafe { GetTickCount64() }.saturating_add(450);
+        }
+        PrefAction::WidgetSize(sz) => {
+            if st.prefs.widget_size == sz {
+                return;
+            }
+            st.prefs.widget_size = sz;
+        }
+        PrefAction::PollInterval(mins) => {
+            if st.prefs.poll_interval_mins == mins {
+                return;
+            }
+            st.prefs.poll_interval_mins = mins;
+        }
+        PrefAction::Language(lang) => {
+            if st.prefs.language == lang {
+                return;
+            }
+            st.prefs.language = lang;
+            st.lang = lang;
+        }
+        PrefAction::ToggleShowSleeping => {
+            st.prefs.show_sleeping = !st.prefs.show_sleeping;
+        }
+        PrefAction::ToggleAutostart => {
+            st.prefs.autostart = !st.prefs.autostart;
+        }
+    }
+    st.pending_prefs.push(action);
+    st.hovered_action = None;
+    if !st.owner_hwnd.0.is_null() {
+        unsafe {
+            let _ = PostMessageW(
+                Some(st.owner_hwnd),
+                WM_FLYOUT_PREF_CHANGE,
+                WPARAM(hwnd.0 as usize),
+                LPARAM(0),
+            );
+        }
+    }
+    relayout_flyout(hwnd, st, false, false, false);
+}
+
+/// Renders the built-in Win11 Fluent Settings card:
+/// - Top header with a single compact `[← 返回]` pill + refined Medium-weight `偏好设置` title.
+/// - 4 clean segmented pill rows (`Widget Size` stays softly disabled in place in Tray-only mode).
+/// - Subtle divider + 2 Win11 native Toggle Switch rows (4x supersampled anti-aliased capsules).
+#[allow(clippy::too_many_arguments)]
+fn paint_settings_view(
+    hdc: HDC,
+    f_val: &FontPair,
+    f_key: &FontPair,
+    f_pill: &FontPair,
+    state: &mut FlyoutState,
+    w: i32,
+    th: &FlyoutTheme,
+) {
+    let dpi = state.dpi;
+    let lang = state.lang;
+    let tr = i18n::strings(lang);
+    let s = |v: i32| scale_px(v, dpi);
+    let pad_x = s(12);
+    let y = s(12) - state.scroll_y;
+    let ch = s(settings_card_logical_height());
+    let card_rc = RECT {
+        left: pad_x,
+        top: y,
+        right: w - pad_x,
+        bottom: y + ch,
+    };
+    draw_round_box(hdc, card_rc, s(7), th.card_bg, th.card_border);
+
+    let ix0 = card_rc.left + s(14);
+    let ix1 = card_rc.right - s(14);
+    let mut cy = card_rc.top + s(12);
+
+    // Header: single `[← 返回]` pill + refined segmented Medium title (never heavy bold YaHei)
+    let header_h = s(SETTINGS_HEADER_H);
+    let back_h = s(FOOTER_BTN_H);
+    let back_top = cy + (header_h - back_h) / 2;
+    let back_rc = RECT {
+        left: ix0,
+        top: back_top,
+        right: ix0 + s(SETTINGS_BACK_PILL_W),
+        bottom: back_top + back_h,
+    };
+    let back_act = HitAction::SwitchView(FlyoutView::Devices);
+    draw_pill(
+        hdc,
+        f_pill,
+        back_rc,
+        tr.flyout_back_btn,
+        false,
+        state.hovered_action == Some(back_act),
+        th,
+        dpi,
+    );
+    state.hit_boxes.push(HitBox {
+        rect: back_rc,
+        action: back_act,
+    });
+
+    let title_rc = RECT {
+        left: back_rc.right + s(10),
+        top: cy,
+        right: ix1,
+        bottom: cy + header_h,
+    };
+    draw_runs(
+        hdc,
+        f_val,
+        tr.menu_preferences,
+        title_rc,
+        th.text_primary,
+        TextAlign::Left,
+        true,
+    );
+    cy += header_h + s(10);
+
+    // Subtle divider beneath header
+    let draw_divider = |top_y: i32| unsafe {
+        let div_brush = OwnedGdiObj(HGDIOBJ(CreateSolidBrush(th.divider).0));
+        let div_rc = RECT {
+            left: ix0,
+            top: top_y,
+            right: ix1,
+            bottom: top_y + s(1).max(1),
+        };
+        let _ = FillRect(
+            hdc,
+            &div_rc,
+            windows::Win32::Graphics::Gdi::HBRUSH(div_brush.0.0),
+        );
+    };
+    draw_divider(cy);
+    cy += s(1) + s(12);
+
+    let label_h = s(SETTINGS_SEC_LABEL_H);
+    let label_gap = s(SETTINGS_SEC_LABEL_GAP);
+    let pill_h = s(PILL_H);
+    let gap_x = s(PILL_GAP_X);
+    let sec_gap = s(SETTINGS_SEC_GAP);
+    let hovered = state.hovered_action;
+
+    let draw_section = |cy: &mut i32,
+                        heading: &str,
+                        enabled: bool,
+                        items: &[(&str, bool, PrefAction)],
+                        boxes: &mut Vec<HitBox>,
+                        trailing_gap: i32| {
+        let lbl_rc = RECT {
+            left: ix0,
+            top: *cy,
+            right: ix1,
+            bottom: *cy + label_h,
+        };
+        draw_runs(
+            hdc,
+            f_key,
+            heading,
+            lbl_rc,
+            if enabled {
+                th.text_secondary
+            } else {
+                th.text_disabled
+            },
+            TextAlign::Left,
+            false,
+        );
+        let py = *cy + label_h + label_gap;
+        let rects = split_row_rects(ix0, ix1, py, pill_h, items.len(), gap_x);
+        for (&(label, active, pref_act), rc) in items.iter().zip(rects) {
+            if enabled {
+                let act = HitAction::Pref(pref_act);
+                draw_pill(
+                    hdc,
+                    f_pill,
+                    rc,
+                    label,
+                    active,
+                    hovered == Some(act),
+                    th,
+                    dpi,
+                );
+                boxes.push(HitBox {
+                    rect: rc,
+                    action: act,
+                });
+            } else {
+                draw_pill_disabled(hdc, f_pill, rc, label, active, th, dpi);
+            }
+        }
+        *cy = py + pill_h + trailing_gap;
+    };
+
+    // 1. Display Mode
+    draw_section(
+        &mut cy,
+        tr.menu_display_mode,
+        true,
+        &[
+            (
+                tr.menu_mode_widget,
+                state.prefs.display_mode == DisplayMode::TaskbarWidget,
+                PrefAction::DisplayMode(DisplayMode::TaskbarWidget),
+            ),
+            (
+                tr.menu_mode_tray,
+                state.prefs.display_mode == DisplayMode::TrayIconOnly,
+                PrefAction::DisplayMode(DisplayMode::TrayIconOnly),
+            ),
+        ],
+        &mut state.hit_boxes,
+        sec_gap,
+    );
+
+    // 2. Widget Size (always stays in place; softly disabled & non-clickable in Tray-only mode)
+    let widget_size_enabled = state.prefs.display_mode == DisplayMode::TaskbarWidget;
+    draw_section(
+        &mut cy,
+        tr.menu_widget_size,
+        widget_size_enabled,
+        &[
+            (
+                tr.menu_size_compact,
+                state.prefs.widget_size == WidgetSize::Compact,
+                PrefAction::WidgetSize(WidgetSize::Compact),
+            ),
+            (
+                tr.menu_size_standard,
+                state.prefs.widget_size == WidgetSize::Standard,
+                PrefAction::WidgetSize(WidgetSize::Standard),
+            ),
+            (
+                tr.menu_size_large,
+                state.prefs.widget_size == WidgetSize::Large,
+                PrefAction::WidgetSize(WidgetSize::Large),
+            ),
+        ],
+        &mut state.hit_boxes,
+        sec_gap,
+    );
+
+    // 3. Polling Interval
+    draw_section(
+        &mut cy,
+        tr.menu_poll_interval,
+        true,
+        &[
+            (
+                tr.menu_poll_5,
+                state.prefs.poll_interval_mins == 5,
+                PrefAction::PollInterval(5),
+            ),
+            (
+                tr.menu_poll_10,
+                state.prefs.poll_interval_mins == 10,
+                PrefAction::PollInterval(10),
+            ),
+            (
+                tr.menu_poll_15,
+                state.prefs.poll_interval_mins == 15,
+                PrefAction::PollInterval(15),
+            ),
+        ],
+        &mut state.hit_boxes,
+        sec_gap,
+    );
+
+    // 4. Language
+    draw_section(
+        &mut cy,
+        tr.flyout_settings_language,
+        true,
+        &[
+            (
+                tr.menu_lang_zh,
+                state.prefs.language == Lang::Zh,
+                PrefAction::Language(Lang::Zh),
+            ),
+            (
+                tr.menu_lang_en,
+                state.prefs.language == Lang::En,
+                PrefAction::Language(Lang::En),
+            ),
+        ],
+        &mut state.hit_boxes,
+        s(12),
+    );
+
+    // Subtle divider before Win11 native Toggle Switch rows
+    draw_divider(cy);
+    cy += s(1) + s(8);
+
+    // 5. Two Win11 native Toggle Switch rows (label on left + 4x anti-aliased switch on right)
+    let row_h = s(SETTINGS_TOGGLE_ROW_H);
+    let row_gap = s(SETTINGS_TOGGLE_ROW_GAP);
+    let sw_w = s(SETTINGS_TOGGLE_W);
+    let sw_h = s(SETTINGS_TOGGLE_H);
+    for (idx, (label, checked, pref_act)) in [
+        (
+            tr.menu_show_sleeping,
+            state.prefs.show_sleeping,
+            PrefAction::ToggleShowSleeping,
+        ),
+        (
+            tr.menu_autostart,
+            state.prefs.autostart,
+            PrefAction::ToggleAutostart,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let top = cy + (idx as i32) * (row_h + row_gap);
+        let row_hit_rc = RECT {
+            left: ix0 - s(4),
+            top,
+            right: ix1 + s(4),
+            bottom: top + row_h,
+        };
+        let act = HitAction::Pref(pref_act);
+        let is_hov = hovered == Some(act);
+        if is_hov {
+            draw_round_box(hdc, row_hit_rc, s(6), th.cell_hover_bg, th.cell_hover_bg);
+        }
+
+        let sw_top = top + (row_h - sw_h) / 2;
+        let sw_rc = RECT {
+            left: ix1 - sw_w,
+            top: sw_top,
+            right: ix1,
+            bottom: sw_top + sw_h,
+        };
+        let lbl_rc = RECT {
+            left: ix0,
+            top,
+            right: sw_rc.left - s(10),
+            bottom: top + row_h,
+        };
+        draw_runs(
+            hdc,
+            f_val,
+            label,
+            lbl_rc,
+            th.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        draw_toggle_switch(hdc, sw_rc, checked, is_hov, state.light);
+        state.hit_boxes.push(HitBox {
+            rect: row_hit_rc,
+            action: act,
+        });
+    }
 }
 
 fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
@@ -2091,10 +3397,20 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
         state.hit_boxes.clear();
         let mut latest_edit_rect: Option<RECT> = None;
 
-        let pad_x = s(12);
-        let mut y = s(12);
+        let footer_h = s(footer_logical_height(state.view));
+        let footer_top = (h - footer_h).max(0);
+        state.viewport_h = footer_top;
 
-        if state.cards.is_empty() {
+        // Clip scrollable card list strictly above the fixed bottom footer bar.
+        let clip_rgn = OwnedGdiObj(HGDIOBJ(CreateRectRgn(0, 0, w, footer_top).0));
+        let _ = SelectClipRgn(mem.0, Some(HRGN(clip_rgn.0.0)));
+
+        let pad_x = s(12);
+        let mut y = s(12) - state.scroll_y;
+
+        if state.view == FlyoutView::Settings {
+            paint_settings_view(mem.0, &f_val, &f_key, &f_pill, state, w, &th);
+        } else if state.cards.is_empty() {
             let card_rc = RECT {
                 left: pad_x,
                 top: y,
@@ -2114,6 +3430,10 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
         } else {
             for (card_idx, card) in state.cards.iter().enumerate() {
                 let ch = s(card_logical_height(card, card_idx, state.expanded, lang));
+                if y + ch <= 0 || y >= footer_top {
+                    y += ch + s(8);
+                    continue;
+                }
                 let card_rc = RECT {
                     left: pad_x,
                     top: y,
@@ -2295,10 +3615,15 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
                             right: ix1,
                             bottom: cy + s(20),
                         };
+                        let msg = if card.loading_driver {
+                            tr.flyout_loading_driver
+                        } else {
+                            tr.flyout_battery_only
+                        };
                         draw_runs(
                             mem.0,
                             &f_sub,
-                            tr.flyout_battery_only,
+                            msg,
                             no_rc,
                             th.text_secondary,
                             TextAlign::Left,
@@ -2469,11 +3794,47 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
                 y += ch + s(8);
             }
         }
-        state.dpi_edit_rect = latest_edit_rect;
+
+        // Clip hit boxes strictly to the visible scroll viewport so scrolled-under items
+        // never intercept clicks over the fixed footer or top edge.
+        state.hit_boxes.retain_mut(|hb| {
+            hb.rect.top = hb.rect.top.max(0);
+            hb.rect.bottom = hb.rect.bottom.min(footer_top);
+            hb.rect.bottom > hb.rect.top
+        });
+        state.dpi_edit_rect = latest_edit_rect.filter(|rc| rc.top >= 0 && rc.bottom <= footer_top);
+
+        // Restore full-window clip before drawing subtle scrollbar indicator & fixed footer.
+        let _ = SelectClipRgn(mem.0, None);
+
+        if state.max_scroll > 0 && footer_top > s(24) {
+            let track_top = s(8);
+            let track_bot = (footer_top - s(8)).max(track_top + s(12));
+            let track_h = track_bot - track_top;
+            let content_h = footer_top + state.max_scroll;
+            let thumb_h = ((track_h as i64 * footer_top as i64) / content_h.max(1) as i64)
+                .clamp(s(22) as i64, track_h as i64) as i32;
+            let thumb_travel = (track_h - thumb_h).max(0);
+            let thumb_y = track_top
+                + ((thumb_travel as i64 * state.scroll_y as i64) / state.max_scroll.max(1) as i64)
+                    as i32;
+            let thumb_w = s(3).max(2);
+            let thumb_rc = RECT {
+                left: w - s(5).max(thumb_w + 1),
+                top: thumb_y,
+                right: w - s(2).max(1),
+                bottom: thumb_y + thumb_h,
+            };
+            draw_round_box(
+                mem.0,
+                thumb_rc,
+                thumb_w / 2 + 1,
+                th.edit_bottom_rest,
+                th.edit_bottom_rest,
+            );
+        }
 
         // Bottom status footer bar
-        let footer_h = s(FOOTER_H);
-        let footer_top = h - footer_h;
         let div_brush = OwnedGdiObj(HGDIOBJ(CreateSolidBrush(th.divider).0));
         let fdiv_rc = RECT {
             left: 0,
@@ -2491,89 +3852,130 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
         let btn_top = footer_top + (footer_h - btn_h) / 2;
         let btn_gap = s(6);
 
-        let refresh_txt_w = measure_runs_width(mem.0, &f_badge, tr.flyout_refresh_btn);
-        let refresh_btn_w = (refresh_txt_w + s(20)).max(s(54));
-        let btn_rc = RECT {
-            left: w - pad_x - refresh_btn_w,
-            top: btn_top,
-            right: w - pad_x,
-            bottom: btn_top + btn_h,
-        };
-        state.refresh_btn_rect = btn_rc;
+        if state.view == FlyoutView::Settings {
+            // Compact hint-only footer (no duplicate Back button — top-left Back pill handles return).
+            state.refresh_btn_rect = RECT::default();
+            state.lang_btn_rect = RECT::default();
+            state.settings_btn_rect = RECT::default();
 
-        let lang_label = tr.flyout_lang_switch_btn;
-        let lang_txt_w = measure_runs_width(mem.0, &f_badge, lang_label);
-        let lang_btn_w = (lang_txt_w + s(20)).max(s(62));
-        let lang_rc = RECT {
-            left: btn_rc.left - btn_gap - lang_btn_w,
-            top: btn_top,
-            right: btn_rc.left - btn_gap,
-            bottom: btn_top + btn_h,
-        };
-        state.lang_btn_rect = lang_rc;
-
-        let (footer_status, footer_color) = match state.feedback.as_ref() {
-            Some(fb) => (
-                fb.text.clone(),
-                match fb.tone {
-                    FeedbackTone::Info => th.accent_blue,
-                    FeedbackTone::Success => th.accent_green,
-                    FeedbackTone::Error => th.accent_red,
-                },
-            ),
-            None => (
-                i18n::format_last_updated(&state.updated_hhmm, lang),
+            let hint_rc = RECT {
+                left: pad_x + s(14),
+                top: footer_top + 1,
+                right: w - pad_x - s(14),
+                bottom: h,
+            };
+            draw_runs(
+                mem.0,
+                &f_sub,
+                tr.flyout_settings_autosave,
+                hint_rc,
                 th.text_secondary,
-            ),
-        };
-        let time_rc = RECT {
-            left: pad_x,
-            top: footer_top + 1,
-            right: lang_rc.left - s(8),
-            bottom: h,
-        };
-        draw_runs(
-            mem.0,
-            &f_sub,
-            &footer_status,
-            time_rc,
-            footer_color,
-            TextAlign::Left,
-            true,
-        );
-
-        // Target-language switch pill button (`English` in ZH mode, `简体中文` in EN mode)
-        let lang_fill = if state.lang_hovered {
-            th.btn_hover_bg
+                TextAlign::Left,
+                true,
+            );
         } else {
-            th.btn_bg
-        };
-        draw_round_box(mem.0, lang_rc, s(4), lang_fill, th.btn_border);
-        draw_runs(
-            mem.0,
-            &f_badge,
-            lang_label,
-            lang_rc,
-            th.text_primary,
-            TextAlign::Center,
-            false,
-        );
+            let refresh_txt_w = measure_runs_width(mem.0, &f_badge, tr.flyout_refresh_btn);
+            let refresh_btn_w = (refresh_txt_w + s(20)).max(s(54));
+            let btn_rc = RECT {
+                left: w - pad_x - refresh_btn_w,
+                top: btn_top,
+                right: w - pad_x,
+                bottom: btn_top + btn_h,
+            };
+            state.refresh_btn_rect = btn_rc;
 
-        let btn_fill = if state.refresh_hovered {
-            th.btn_hover_bg
-        } else {
-            th.btn_bg
-        };
-        draw_round_box(mem.0, btn_rc, s(4), btn_fill, th.btn_border);
-        draw_runs(
-            mem.0,
-            &f_badge,
-            tr.flyout_refresh_btn,
-            btn_rc,
-            th.text_primary,
-            TextAlign::Center,
-            false,
-        );
+            let lang_label = tr.flyout_lang_switch_btn;
+            let lang_txt_w = measure_runs_width(mem.0, &f_badge, lang_label);
+            let lang_btn_w = (lang_txt_w + s(20)).max(s(62));
+            let lang_rc = RECT {
+                left: btn_rc.left - btn_gap - lang_btn_w,
+                top: btn_top,
+                right: btn_rc.left - btn_gap,
+                bottom: btn_top + btn_h,
+            };
+            state.lang_btn_rect = lang_rc;
+
+            let gear_btn_w = s(28);
+            let settings_rc = RECT {
+                left: lang_rc.left - btn_gap - gear_btn_w,
+                top: btn_top,
+                right: lang_rc.left - btn_gap,
+                bottom: btn_top + btn_h,
+            };
+            state.settings_btn_rect = settings_rc;
+
+            let (footer_status, footer_color) = match state.feedback.as_ref() {
+                Some(fb) => (
+                    fb.text.clone(),
+                    match fb.tone {
+                        FeedbackTone::Info => th.accent_blue,
+                        FeedbackTone::Success => th.accent_green,
+                        FeedbackTone::Error => th.accent_red,
+                    },
+                ),
+                None => (
+                    i18n::format_last_updated(&state.updated_hhmm, lang),
+                    th.text_secondary,
+                ),
+            };
+            let time_rc = RECT {
+                left: pad_x,
+                top: footer_top + 1,
+                right: settings_rc.left - s(8),
+                bottom: h,
+            };
+            draw_runs(
+                mem.0,
+                &f_sub,
+                &footer_status,
+                time_rc,
+                footer_color,
+                TextAlign::Left,
+                true,
+            );
+
+            // 4x supersampled Win11 Segoe Fluent Icons Settings gear button
+            let gear_fill = if state.settings_hovered {
+                th.btn_hover_bg
+            } else {
+                th.btn_bg
+            };
+            draw_round_box(mem.0, settings_rc, s(4), gear_fill, th.btn_border);
+            draw_gear_icon(mem.0, settings_rc, th.text_primary, dpi);
+
+            // Target-language switch pill button (`English` in ZH mode, `简体中文` in EN mode)
+            let lang_fill = if state.lang_hovered {
+                th.btn_hover_bg
+            } else {
+                th.btn_bg
+            };
+            draw_round_box(mem.0, lang_rc, s(4), lang_fill, th.btn_border);
+            draw_runs(
+                mem.0,
+                &f_badge,
+                lang_label,
+                lang_rc,
+                th.text_primary,
+                TextAlign::Center,
+                false,
+            );
+
+            let btn_fill = if state.refresh_hovered {
+                th.btn_hover_bg
+            } else {
+                th.btn_bg
+            };
+            draw_round_box(mem.0, btn_rc, s(4), btn_fill, th.btn_border);
+            draw_runs(
+                mem.0,
+                &f_badge,
+                tr.flyout_refresh_btn,
+                btn_rc,
+                th.text_primary,
+                TextAlign::Center,
+                false,
+            );
+        }
 
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem.0), 0, 0, SRCCOPY);
         SelectObject(mem.0, old_bmp);
@@ -2638,6 +4040,8 @@ pub fn open_flyout(
     cards: Vec<FlyoutCard>,
     updated_hhmm: String,
     lang: Lang,
+    initial_view: FlyoutView,
+    prefs: FlyoutPrefs,
 ) -> Option<HWND> {
     register_flyout_class();
     let light = is_apps_light_theme();
@@ -2653,12 +4057,17 @@ pub fn open_flyout(
         dpi: 96,
         light,
         lang,
+        view: initial_view,
+        prefs,
+        pending_prefs: Vec::new(),
         cards,
         updated_hhmm,
         refresh_btn_rect: RECT::default(),
         refresh_hovered: false,
         lang_btn_rect: RECT::default(),
         lang_hovered: false,
+        settings_btn_rect: RECT::default(),
+        settings_hovered: false,
         expanded: None,
         hit_boxes: Vec::new(),
         hovered_action: None,
@@ -2672,7 +4081,11 @@ pub fn open_flyout(
         pending_write: None,
         feedback: None,
         suppress_deactivate: false,
+        deactivate_guard_until_ms: 0,
         mouse_tracked: false,
+        scroll_y: 0,
+        max_scroll: 0,
+        viewport_h: 0,
     });
     let state_ptr = Box::into_raw(state);
 
@@ -2720,11 +4133,59 @@ pub fn open_flyout(
             size_of::<u32>() as u32,
         );
 
-        let (fw, fh) = compute_flyout_size(&st.cards, st.expanded, st.dpi, st.lang);
         let work = work_area_for_anchor(st.anchor);
-        let (fx, fy) = compute_flyout_position(st.anchor, work, fw, fh, st.dpi);
+        let metrics = compute_flyout_metrics_for_view(
+            st.view,
+            &st.cards,
+            st.expanded,
+            st.prefs,
+            work,
+            st.dpi,
+            st.lang,
+        );
+        st.scroll_y = 0;
+        st.max_scroll = metrics.max_scroll;
+        st.viewport_h = metrics.viewport_height;
+        sync_state_hit_boxes(st, metrics.width);
+        let (fx, fy) =
+            compute_flyout_position(st.anchor, work, metrics.width, metrics.height, st.dpi);
 
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), fx, fy, fw, fh, SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            fx,
+            fy,
+            metrics.width,
+            metrics.height,
+            SWP_NOACTIVATE,
+        );
+        // Re-check monitor DPI after positioning onto the target monitor (multi-monitor mixed DPI).
+        let moved_dpi = GetDpiForWindow(hwnd);
+        if moved_dpi > 0 && moved_dpi != st.dpi {
+            st.dpi = moved_dpi;
+            let m2 = compute_flyout_metrics_for_view(
+                st.view,
+                &st.cards,
+                st.expanded,
+                st.prefs,
+                work,
+                st.dpi,
+                st.lang,
+            );
+            st.max_scroll = m2.max_scroll;
+            st.viewport_h = m2.viewport_height;
+            sync_state_hit_boxes(st, m2.width);
+            let (fx2, fy2) = compute_flyout_position(st.anchor, work, m2.width, m2.height, st.dpi);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                fx2,
+                fy2,
+                m2.width,
+                m2.height,
+                SWP_NOACTIVATE,
+            );
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -2734,6 +4195,22 @@ pub fn open_flyout(
 
 /// Updates an already-open flyout in place (used when clicking the footer Refresh button).
 pub fn update_flyout(hwnd: HWND, cards: Vec<FlyoutCard>, updated_hhmm: String, lang: Lang) {
+    update_flyout_inner(hwnd, cards, updated_hhmm, lang, false);
+}
+
+/// Updates an already-open flyout in place from an asynchronous wake-check probe while preserving
+/// any user-opened accordion (remapped by `device_key`) and any in-flight hardware write state.
+pub fn update_flyout_live(hwnd: HWND, cards: Vec<FlyoutCard>, updated_hhmm: String, lang: Lang) {
+    update_flyout_inner(hwnd, cards, updated_hhmm, lang, true);
+}
+
+fn update_flyout_inner(
+    hwnd: HWND,
+    cards: Vec<FlyoutCard>,
+    updated_hhmm: String,
+    lang: Lang,
+    preserve_interaction: bool,
+) {
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
         return;
     }
@@ -2743,16 +4220,23 @@ pub fn update_flyout(hwnd: HWND, cards: Vec<FlyoutCard>, updated_hhmm: String, l
     }
     unsafe {
         let st = &mut *ptr;
+        let remapped = remap_expanded_after_cards_update(&st.cards, &cards, st.expanded);
         st.cards = cards;
+        st.expanded = remapped;
         st.updated_hhmm = updated_hhmm;
         st.lang = lang;
         st.light = is_apps_light_theme();
-        cancel_dpi_hold(hwnd, st);
-        cancel_dpi_debounce(hwnd, st);
-        st.collapse_after_write = false;
-        st.writing = false;
-        st.feedback = None;
-        relayout_flyout(hwnd, st, true, false);
+        let reset_edit = if preserve_interaction {
+            st.dpi_pending_commit.is_none() && !st.dpi_edit_focused
+        } else {
+            cancel_dpi_hold(hwnd, st);
+            cancel_dpi_debounce(hwnd, st);
+            st.collapse_after_write = false;
+            st.writing = false;
+            st.feedback = None;
+            true
+        };
+        relayout_flyout(hwnd, st, reset_edit, false, false);
     }
 }
 
@@ -2768,6 +4252,7 @@ pub fn update_flyout_language(hwnd: HWND, lang: Lang) {
     unsafe {
         let st = &mut *ptr;
         st.lang = lang;
+        st.prefs.language = lang;
         if st.writing {
             st.feedback = Some(WriteFeedback {
                 text: i18n::strings(lang).flyout_writing.to_string(),
@@ -2776,8 +4261,107 @@ pub fn update_flyout_language(hwnd: HWND, lang: Lang) {
         } else {
             st.feedback = None;
         }
-        relayout_flyout(hwnd, st, false, false);
+        relayout_flyout(hwnd, st, false, false, false);
     }
+}
+
+/// Drains all queued preference changes posted from the flyout's built-in Settings view.
+pub fn take_pending_prefs(hwnd: HWND) -> Vec<PrefAction> {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Vec::new();
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FlyoutState };
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    unsafe { std::mem::take(&mut (*ptr).pending_prefs) }
+}
+
+/// Synchronizes authoritative app preferences into an already-open flyout without closing it.
+pub fn update_flyout_prefs(hwnd: HWND, prefs: FlyoutPrefs) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FlyoutState };
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &mut *ptr;
+        st.prefs = prefs;
+        st.lang = prefs.language;
+        relayout_flyout(hwnd, st, false, false, false);
+    }
+}
+
+/// Switches an already-open flyout in place to `view` (`Devices` or `Settings`).
+pub fn switch_flyout_view(hwnd: HWND, view: FlyoutView) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FlyoutState };
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        switch_state_view(hwnd, &mut *ptr, view);
+    }
+}
+
+/// Guards an open flyout against transient cross-process `WM_ACTIVATE(WA_INACTIVE)` blips
+/// triggered by `SetParent(widget, Shell_TrayWnd)` / `Shell_NotifyIconW` during live display-mode
+/// switching in the built-in Settings view.
+pub fn set_flyout_mode_switch_guard(hwnd: HWND, active: bool) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FlyoutState };
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &mut *ptr;
+        st.suppress_deactivate = active;
+        st.deactivate_guard_until_ms = GetTickCount64().saturating_add(350);
+    }
+}
+
+/// Smoothly updates the open flyout's anchor rectangle (e.g. after switching between tray icon and
+/// taskbar widget) and keeps foreground focus firmly on the flyout without triggering auto-close.
+pub fn reanchor_and_focus_flyout(hwnd: HWND, new_anchor: RECT) {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FlyoutState };
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let st = &mut *ptr;
+        let prev_suppress = st.suppress_deactivate;
+        st.suppress_deactivate = true;
+        st.anchor = new_anchor;
+        relayout_flyout(hwnd, st, false, false, false);
+        let _ = SetForegroundWindow(hwnd);
+        st.suppress_deactivate = prev_suppress;
+    }
+}
+
+/// Returns `true` when the current foreground window is null, our own app, or the Windows taskbar
+/// (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) — indicating a spurious mode-switch focus blip
+/// rather than the user intentionally clicking another application.
+fn is_taskbar_or_own_foreground(flyout_hwnd: HWND, owner_hwnd: HWND) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || fg == flyout_hwnd || fg == owner_hwnd {
+        return true;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(fg, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd"
 }
 
 /// Retrieves the queued hardware write request posted by the flyout (leak-free handoff to `TrayApp`).
@@ -2847,7 +4431,7 @@ pub fn apply_card_write_result(
             }
         };
         let _ = SetTimer(Some(hwnd), TIMER_FEEDBACK_ID, FEEDBACK_CLEAR_MS, None);
-        relayout_flyout(hwnd, st, reset_edit_text, false);
+        relayout_flyout(hwnd, st, reset_edit_text, false, false);
     }
 }
 
@@ -2906,8 +4490,18 @@ unsafe extern "system" fn flyout_wndproc(
                 let is_own_child = !activating.0.is_null()
                     && (activating == hwnd || unsafe { IsChild(hwnd, activating).as_bool() });
                 if !is_own_child {
-                    unsafe {
-                        let _ = DestroyWindow(hwnd);
+                    let guarded_blip = unsafe { GetTickCount64() } < st.deactivate_guard_until_ms
+                        && is_taskbar_or_own_foreground(hwnd, st.owner_hwnd);
+                    if guarded_blip {
+                        st.suppress_deactivate = true;
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                        st.suppress_deactivate = false;
+                    } else {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
                     }
                 }
             }
@@ -3004,12 +4598,8 @@ unsafe extern "system" fn flyout_wndproc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let over_refresh = pt_in_rect(st.refresh_btn_rect, x, y);
             let over_lang = pt_in_rect(st.lang_btn_rect, x, y);
-            let over_hit = st
-                .hit_boxes
-                .iter()
-                .rev()
-                .find(|hb| pt_in_rect(hb.rect, x, y))
-                .map(|hb| hb.action);
+            let over_settings = pt_in_rect(st.settings_btn_rect, x, y);
+            let over_hit = hit_test_boxes(&st.hit_boxes, x, y).map(|hb| hb.action);
 
             let mut dirty = false;
             if over_refresh != st.refresh_hovered {
@@ -3018,6 +4608,10 @@ unsafe extern "system" fn flyout_wndproc(
             }
             if over_lang != st.lang_hovered {
                 st.lang_hovered = over_lang;
+                dirty = true;
+            }
+            if over_settings != st.settings_hovered {
+                st.settings_hovered = over_settings;
                 dirty = true;
             }
             if over_hit != st.hovered_action {
@@ -3054,6 +4648,10 @@ unsafe extern "system" fn flyout_wndproc(
                 st.lang_hovered = false;
                 dirty = true;
             }
+            if st.settings_hovered {
+                st.settings_hovered = false;
+                dirty = true;
+            }
             if st.hovered_action.take().is_some() {
                 dirty = true;
             }
@@ -3064,9 +4662,17 @@ unsafe extern "system" fn flyout_wndproc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            handle_mouse_wheel(hwnd, st, wparam);
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
             let hit_child = HWND(wparam.0 as *mut c_void) != hwnd;
-            if !hit_child && (st.refresh_hovered || st.lang_hovered || st.hovered_action.is_some())
+            if !hit_child
+                && (st.refresh_hovered
+                    || st.lang_hovered
+                    || st.settings_hovered
+                    || st.hovered_action.is_some())
             {
                 unsafe {
                     if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
@@ -3080,11 +4686,7 @@ unsafe extern "system" fn flyout_wndproc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(hit) = st
-                .hit_boxes
-                .iter()
-                .rev()
-                .find(|hb| pt_in_rect(hb.rect, x, y))
+            if let Some(hit) = hit_test_boxes(&st.hit_boxes, x, y)
                 && let HitAction::DpiStep(card_idx, delta) = hit.action
             {
                 if !st.writing {
@@ -3125,7 +4727,7 @@ unsafe extern "system" fn flyout_wndproc(
                         let _ = PostMessageW(
                             Some(st.owner_hwnd),
                             WM_FLYOUT_REFRESH,
-                            WPARAM(0),
+                            WPARAM(hwnd.0 as usize),
                             LPARAM(0),
                         );
                     }
@@ -3136,17 +4738,18 @@ unsafe extern "system" fn flyout_wndproc(
                         let _ = PostMessageW(
                             Some(st.owner_hwnd),
                             WM_FLYOUT_TOGGLE_LANG,
-                            WPARAM(0),
+                            WPARAM(hwnd.0 as usize),
                             LPARAM(0),
                         );
                     }
                 }
-            } else if let Some(hit) = st
-                .hit_boxes
-                .iter()
-                .rev()
-                .find(|hb| pt_in_rect(hb.rect, x, y))
-            {
+            } else if pt_in_rect(st.settings_btn_rect, x, y) {
+                let next_view = match st.view {
+                    FlyoutView::Devices => FlyoutView::Settings,
+                    FlyoutView::Settings => FlyoutView::Devices,
+                };
+                switch_state_view(hwnd, st, next_view);
+            } else if let Some(hit) = hit_test_boxes(&st.hit_boxes, x, y) {
                 let action = hit.action;
                 match action {
                     HitAction::ToggleSection(card_idx, kind) => {
@@ -3154,13 +4757,14 @@ unsafe extern "system" fn flyout_wndproc(
                         cancel_dpi_debounce(hwnd, st);
                         st.collapse_after_write = false;
                         let target = ExpandedSection { card_idx, kind };
-                        if st.expanded == Some(target) {
-                            st.expanded = None;
-                        } else {
+                        let opening = st.expanded != Some(target);
+                        if opening {
                             st.expanded = Some(target);
+                        } else {
+                            st.expanded = None;
                         }
                         st.hovered_action = None;
-                        relayout_flyout(hwnd, st, true, kind == ParamKind::Dpi);
+                        relayout_flyout(hwnd, st, true, opening && kind == ParamKind::Dpi, opening);
                     }
                     HitAction::Write(card_idx, param) => {
                         cancel_dpi_hold(hwnd, st);
@@ -3173,6 +4777,12 @@ unsafe extern "system" fn flyout_wndproc(
                     }
                     HitAction::DpiSubmit(card_idx) => {
                         submit_dpi_from_edit(hwnd, st, card_idx);
+                    }
+                    HitAction::SwitchView(target) => {
+                        switch_state_view(hwnd, st, target);
+                    }
+                    HitAction::Pref(pref_act) => {
+                        apply_pref_click(hwnd, st, pref_act);
                     }
                 }
             } else if st.dpi_edit_rect.is_some_and(|rc| pt_in_rect(rc, x, y))
@@ -3196,8 +4806,12 @@ unsafe extern "system" fn flyout_wndproc(
             destroy_dpi_edit(st);
             if !st.owner_hwnd.0.is_null() {
                 unsafe {
-                    let _ =
-                        PostMessageW(Some(st.owner_hwnd), WM_FLYOUT_CLOSED, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(
+                        Some(st.owner_hwnd),
+                        WM_FLYOUT_CLOSED,
+                        WPARAM(hwnd.0 as usize),
+                        LPARAM(0),
+                    );
                 }
             }
             LRESULT(0)
@@ -3579,9 +5193,10 @@ mod tests {
                         "battery-only notice overflow for {lang:?} at {dpi} DPI"
                     );
 
-                    // Footer: timestamp + gap + [English / 简体中文] + gap + [Refresh / 刷新] must fit
+                    // Footer: timestamp + gap + [⚙] + gap + [English / 简体中文] + gap + [Refresh / 刷新] must fit
                     let updated_text = i18n::format_last_updated("23:59", lang);
                     let time_w = measure_runs_width(dc.0, &f_sub, &updated_text);
+                    let gear_w = s(28);
                     let refresh_w = (measure_runs_width(dc.0, &f_badge, tr.flyout_refresh_btn)
                         + s(20))
                     .max(s(54));
@@ -3589,10 +5204,17 @@ mod tests {
                         + s(20))
                     .max(s(62));
 
-                    let footer_needed = time_w + s(8) + lang_w + s(6) + refresh_w;
+                    let footer_needed = time_w + s(8) + gear_w + s(6) + lang_w + s(6) + refresh_w;
                     assert!(
                         footer_needed <= footer_inner_w,
                         "footer overflow ({footer_needed} > {footer_inner_w}) for {lang:?} at {dpi} DPI"
+                    );
+
+                    // Settings view footer: hint-only text fits cleanly inside card inner bounds
+                    let autosave_w = measure_runs_width(dc.0, &f_sub, tr.flyout_settings_autosave);
+                    assert!(
+                        autosave_w <= card_inner_w,
+                        "settings footer hint overflow for {lang:?} at {dpi} DPI"
                     );
                 }
             }
@@ -3631,15 +5253,19 @@ mod tests {
             sensor_kind: Some(SensorKind::Pulsar3955),
             max_polling_rate_hz: Some(8000),
             cid_mid: Some((87, 107)),
+            ..Default::default()
         };
         let tenz_caps = write_capabilities(&tenz_spec, &tenz_info);
         let tenz_card = FlyoutCard {
             device_key: "addr_2d7ca5".into(),
+            hid_path: Some(r"\\?\hid#vid_3710&pid_5504&mi_01#tenz".into()),
+            vid_pid: (0x3710, 0x5504),
             name: "Pulsar TenZ 2.0 Mini Misty Blue".into(),
             percent: Some(85),
             voltage_mv: Some(4040),
             charging: false,
             online: true,
+            loading_driver: false,
             connection: ConnectionMode::Wireless,
             protocol: ProtocolKind::Compx17,
             driver: Some(tenz_info.clone()),
@@ -3727,6 +5353,7 @@ mod tests {
                     kind: ParamKind::Dpi,
                 }),
                 win_w,
+                0,
                 dpi,
                 Lang::Zh,
             )
@@ -3807,6 +5434,459 @@ mod tests {
                         assert!(
                             measure_runs_width(dc.0, &f_pill, label) <= sensor_w - s(4),
                             "sensor pill '{label}' overflow for {lang:?} at {dpi} DPI"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn respects_can_edit_dpi_lock_and_computes_multi_device_scroll_metrics() {
+        use crate::protocol::write_capabilities;
+        use crate::registry::{Brand, DeviceSpec, ProtocolKind};
+
+        // Huan / Huan M temporary special DPI lock (`0x97` active) disables DPI editing
+        // while keeping polling rate / LOD / sleep / debounce / sensor writable.
+        let huan_spec = DeviceSpec {
+            vid: 0x36A7,
+            pid: 0xA863,
+            default_name: "WLmouse Huan",
+            brand: Brand::Wlmouse,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Wlmouse,
+            default_sensor: SensorKind::Wlmouse30k,
+        };
+        let locked_info = DriverInfo {
+            active_dpi: Some(1200),
+            active_dpi_stage: Some(2),
+            dpi_stages: Some(vec![400, 800, 1600, 3200]),
+            polling_rate_hz: Some(2000),
+            lod_mm: Some(1.0),
+            sleep_secs: Some(60),
+            debounce_ms: Some(4),
+            motion_sync: Some(true),
+            sensor_kind: Some(SensorKind::Wlmouse30k),
+            max_polling_rate_hz: Some(8000),
+            wlmouse_temp_dpi_lock: true,
+            ..Default::default()
+        };
+        let locked_caps = write_capabilities(&huan_spec, &locked_info);
+        assert!(locked_caps.writable);
+        assert!(!locked_caps.can_edit_dpi);
+
+        let huan_card = FlyoutCard {
+            device_key: "wl_huan".into(),
+            hid_path: Some(r"\\?\hid#vid_36a7&pid_a863#huan".into()),
+            vid_pid: (0x36A7, 0xA863),
+            name: "WLmouse Huan".into(),
+            percent: Some(88),
+            voltage_mv: None,
+            charging: false,
+            online: true,
+            loading_driver: false,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Wlmouse,
+            driver: Some(locked_info),
+            caps: locked_caps,
+        };
+        assert!(!is_param_editable(&huan_card, ParamKind::Dpi));
+        assert!(is_param_editable(&huan_card, ParamKind::Polling));
+        assert!(is_param_editable(&huan_card, ParamKind::Lod));
+        assert!(
+            locate_dpi_edit_rect(
+                std::slice::from_ref(&huan_card),
+                Some(ExpandedSection {
+                    card_idx: 0,
+                    kind: ParamKind::Dpi,
+                }),
+                FLYOUT_LOGICAL_WIDTH,
+                0,
+                96,
+                Lang::Zh,
+            )
+            .is_none()
+        );
+
+        // Multi-device overflow: 5 full cards exceed a 1080p work area at both 96 & 144 DPI,
+        // clamping window height cleanly inside work area and exposing positive `max_scroll`.
+        let cards: Vec<FlyoutCard> = (0..5)
+            .map(|i| FlyoutCard {
+                device_key: format!("mouse_{i}"),
+                ..huan_card.clone()
+            })
+            .collect();
+        for &(dpi, work_bottom) in &[(96u32, 1032i32), (144u32, 1008i32)] {
+            let work = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: work_bottom,
+            };
+            let m1 = compute_flyout_metrics(&cards[..1], None, work, dpi, Lang::Zh);
+            assert_eq!(
+                m1.max_scroll, 0,
+                "single card must never scroll at {dpi} DPI"
+            );
+
+            let m5 = compute_flyout_metrics(&cards, None, work, dpi, Lang::Zh);
+            assert!(m5.height <= work_bottom - scale_px(24, dpi));
+            assert!(
+                m5.max_scroll > 0,
+                "5 cards must enable vertical scrolling at {dpi} DPI"
+            );
+            assert_eq!(m5.viewport_height, m5.height - scale_px(FOOTER_H, dpi));
+
+            // Expanding polling drawer on bottom card yields valid un-scrolled drawer span.
+            let ex = Some(ExpandedSection {
+                card_idx: 4,
+                kind: ParamKind::Polling,
+            });
+            let (row_top, drawer_bot) =
+                locate_expanded_drawer_span(&cards, ex, dpi, Lang::Zh).expect("drawer span");
+            assert!(drawer_bot > row_top);
+            assert!(drawer_bot > m5.viewport_height);
+        }
+    }
+
+    #[test]
+    fn multi_device_hit_testing_and_scroll_offset_route_second_card_accurately() {
+        use crate::protocol::write_capabilities;
+        use crate::registry::{Brand, DeviceSpec, ProtocolKind};
+
+        let scyrox_spec = DeviceSpec {
+            vid: 0x395A,
+            pid: 0x000E,
+            default_name: "Scyrox V8s",
+            brand: Brand::Scyrox,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Scyrox64,
+            default_sensor: SensorKind::Native,
+        };
+        let scyrox_info = DriverInfo {
+            active_dpi: Some(1600),
+            active_dpi_stage: Some(2),
+            dpi_stages: Some(vec![400, 1600, 3200, 6400]),
+            polling_rate_hz: Some(4000),
+            lod_mm: Some(1.0),
+            sleep_secs: Some(120),
+            debounce_ms: Some(4),
+            motion_sync: Some(true),
+            angle_snapping: Some(false),
+            ripple_control: Some(false),
+            ..Default::default()
+        };
+        let scyrox_card = FlyoutCard {
+            device_key: "395a_000e".into(),
+            hid_path: Some(r"\\?\hid#vid_395a&pid_000e#v8s".into()),
+            vid_pid: (0x395A, 0x000E),
+            name: "Scyrox V8s".into(),
+            percent: Some(72),
+            voltage_mv: None,
+            charging: false,
+            online: true,
+            loading_driver: false,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Scyrox64,
+            caps: write_capabilities(&scyrox_spec, &scyrox_info),
+            driver: Some(scyrox_info),
+        };
+
+        let tenz_spec = DeviceSpec {
+            vid: 0x3710,
+            pid: 0x5504,
+            default_name: "Pulsar TenZ 2.0 Mini Misty Blue",
+            brand: Brand::Pulsar,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::Pulsar3955,
+        };
+        let tenz_info = DriverInfo {
+            active_dpi: Some(800),
+            active_dpi_stage: Some(2),
+            dpi_stages: Some(vec![400, 800, 1600, 3200, 6400, 12800]),
+            polling_rate_hz: Some(2000),
+            lod_mm: Some(0.7),
+            sleep_secs: Some(30),
+            debounce_ms: Some(4),
+            motion_sync: Some(false),
+            angle_snapping: Some(false),
+            ripple_control: Some(false),
+            sensor_kind: Some(SensorKind::Pulsar3955),
+            max_polling_rate_hz: Some(8000),
+            ..Default::default()
+        };
+        let tenz_card = FlyoutCard {
+            device_key: "addr_2d7ca5".into(),
+            hid_path: Some(r"\\?\hid#vid_3710&pid_5504#tenz".into()),
+            vid_pid: (0x3710, 0x5504),
+            name: "Pulsar TenZ 2.0 Mini Misty Blue".into(),
+            percent: Some(85),
+            voltage_mv: Some(4040),
+            charging: false,
+            online: true,
+            loading_driver: false,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            caps: write_capabilities(&tenz_spec, &tenz_info),
+            driver: Some(tenz_info),
+        };
+
+        let dual = vec![scyrox_card.clone(), tenz_card.clone()];
+        for &dpi in &[96u32, 144u32] {
+            let work = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            };
+            let m = compute_flyout_metrics(&dual, None, work, dpi, Lang::Zh);
+            let (boxes, edit_rc) =
+                build_flyout_hit_boxes(&dual, None, m.width, m.viewport_height, 0, dpi, Lang::Zh);
+            assert!(edit_rc.is_none());
+
+            // Both Card 0 (Scyrox V8s) and Card 1 (Pulsar TenZ 2.0) expose clickable DPI & Polling cells.
+            let c0_dpi = boxes
+                .iter()
+                .find(|hb| hb.action == HitAction::ToggleSection(0, ParamKind::Dpi))
+                .expect("Card 0 DPI cell must exist");
+            let c1_dpi = boxes
+                .iter()
+                .find(|hb| hb.action == HitAction::ToggleSection(1, ParamKind::Dpi))
+                .expect("Card 1 DPI cell must exist");
+            assert!(c1_dpi.rect.top > c0_dpi.rect.bottom);
+            assert_eq!(
+                hit_test_boxes(
+                    &boxes,
+                    (c1_dpi.rect.left + c1_dpi.rect.right) / 2,
+                    (c1_dpi.rect.top + c1_dpi.rect.bottom) / 2,
+                )
+                .map(|hb| hb.action),
+                Some(HitAction::ToggleSection(1, ParamKind::Dpi))
+            );
+
+            // Expand DPI on Card 1 (2nd card) -> verify DPI stage pills, ±1/±10 steppers, submit, and EDIT rect.
+            let ex1 = Some(ExpandedSection {
+                card_idx: 1,
+                kind: ParamKind::Dpi,
+            });
+            let m_ex = compute_flyout_metrics(&dual, ex1, work, dpi, Lang::Zh);
+            let scroll = m_ex.max_scroll; // scroll all the way down so Card 1 drawer is fully in viewport
+            let (boxes_ex, edit_rc_ex) = build_flyout_hit_boxes(
+                &dual,
+                ex1,
+                m_ex.width,
+                m_ex.viewport_height,
+                scroll,
+                dpi,
+                Lang::Zh,
+            );
+            let edit_rc_ex = edit_rc_ex.expect("Card 1 DPI EDIT rect must be visible");
+            assert!(edit_rc_ex.top >= 0 && edit_rc_ex.bottom <= m_ex.viewport_height);
+
+            // Every hitbox must stay strictly clipped inside `[0, viewport_height)`.
+            assert!(
+                boxes_ex
+                    .iter()
+                    .all(|hb| hb.rect.top >= 0 && hb.rect.bottom <= m_ex.viewport_height)
+            );
+
+            // Verify clicking Card 1's `+1` stepper and Stage 4 pill route specifically to `card_idx == 1`.
+            let plus1 = boxes_ex
+                .iter()
+                .find(|hb| hb.action == HitAction::DpiStep(1, 1))
+                .expect("Card 1 +1 DPI button must exist");
+            assert_eq!(
+                hit_test_boxes(
+                    &boxes_ex,
+                    (plus1.rect.left + plus1.rect.right) / 2,
+                    (plus1.rect.top + plus1.rect.bottom) / 2,
+                )
+                .map(|hb| hb.action),
+                Some(HitAction::DpiStep(1, 1))
+            );
+
+            let stage4 = boxes_ex
+                .iter()
+                .find(|hb| hb.action == HitAction::Write(1, WriteParam::ActiveDpiStage(4)))
+                .expect("Card 1 stage 4 pill must exist");
+            assert_eq!(
+                hit_test_boxes(
+                    &boxes_ex,
+                    (stage4.rect.left + stage4.rect.right) / 2,
+                    (stage4.rect.top + stage4.rect.bottom) / 2,
+                )
+                .map(|hb| hb.action),
+                Some(HitAction::Write(1, WriteParam::ActiveDpiStage(4)))
+            );
+        }
+
+        // Remapping expanded drawer when card order changes (e.g. clicked focus or async wake)
+        // preserves the open section on the exact same physical mouse by `device_key`.
+        let reordered = vec![tenz_card.clone(), scyrox_card.clone()];
+        let remapped = remap_expanded_after_cards_update(
+            &dual,
+            &reordered,
+            Some(ExpandedSection {
+                card_idx: 1,
+                kind: ParamKind::Polling,
+            }),
+        );
+        assert_eq!(
+            remapped,
+            Some(ExpandedSection {
+                card_idx: 0,
+                kind: ParamKind::Polling,
+            })
+        );
+    }
+
+    #[test]
+    fn settings_view_keeps_constant_height_disables_widget_size_and_lays_out_toggles() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let widget_prefs = FlyoutPrefs {
+            display_mode: DisplayMode::TaskbarWidget,
+            widget_size: WidgetSize::Standard,
+            poll_interval_mins: 10,
+            language: Lang::Zh,
+            show_sleeping: true,
+            autostart: false,
+        };
+        let tray_prefs = FlyoutPrefs {
+            display_mode: DisplayMode::TrayIconOnly,
+            ..widget_prefs
+        };
+
+        for &dpi in &[96u32, 144u32] {
+            let s = |v: i32| scale_px(v, dpi);
+            let m_widget = compute_flyout_metrics_for_view(
+                FlyoutView::Settings,
+                &[],
+                None,
+                widget_prefs,
+                work,
+                dpi,
+                Lang::Zh,
+            );
+            let m_tray = compute_flyout_metrics_for_view(
+                FlyoutView::Settings,
+                &[],
+                None,
+                tray_prefs,
+                work,
+                dpi,
+                Lang::Zh,
+            );
+
+            assert_eq!(m_widget.max_scroll, 0);
+            assert_eq!(m_tray.max_scroll, 0);
+            // Card height stays 100% constant when toggling display mode so cursor never shifts.
+            assert_eq!(
+                m_widget.height, m_tray.height,
+                "Settings view height must stay constant across modes at {dpi} DPI"
+            );
+
+            let boxes_w = build_settings_hit_boxes(
+                widget_prefs,
+                m_widget.width,
+                m_widget.viewport_height,
+                0,
+                dpi,
+            );
+            let boxes_t =
+                build_settings_hit_boxes(tray_prefs, m_tray.width, m_tray.viewport_height, 0, dpi);
+
+            // Back(1) + DisplayMode(2) + WidgetSize(3) + Poll(3) + Lang(2) + ToggleRows(2) = 13 hits
+            assert_eq!(boxes_w.len(), 13);
+            // In Tray-only mode, WidgetSize stays softly rendered in place but exposes 0 hit boxes (10 hits)
+            assert_eq!(boxes_t.len(), 10);
+            assert!(
+                boxes_w
+                    .iter()
+                    .any(|hb| hb.action
+                        == HitAction::Pref(PrefAction::WidgetSize(WidgetSize::Large)))
+            );
+            assert!(
+                !boxes_t
+                    .iter()
+                    .any(|hb| matches!(hb.action, HitAction::Pref(PrefAction::WidgetSize(_))))
+            );
+
+            // Both Win11 toggle rows stay strictly stacked vertically without overlap
+            let sleep_row = boxes_w
+                .iter()
+                .find(|hb| hb.action == HitAction::Pref(PrefAction::ToggleShowSleeping))
+                .expect("Show sleeping toggle row");
+            let auto_row = boxes_w
+                .iter()
+                .find(|hb| hb.action == HitAction::Pref(PrefAction::ToggleAutostart))
+                .expect("Autostart toggle row");
+            assert!(auto_row.rect.top >= sleep_row.rect.bottom);
+
+            // Every hitbox resolves cleanly at its geometric center.
+            for hb in &boxes_w {
+                let cx = (hb.rect.left + hb.rect.right) / 2;
+                let cy = (hb.rect.top + hb.rect.bottom) / 2;
+                assert_eq!(
+                    hit_test_boxes(&boxes_w, cx, cy).map(|h| h.action),
+                    Some(hb.action)
+                );
+            }
+
+            // Bilingual text fit check for header Back pill, 2/3-col pills, and toggle row labels.
+            let ix0 = s(12) + s(14);
+            let ix1 = m_widget.width - s(12) - s(14);
+            let two_col_w = split_row_rects(ix0, ix1, 0, s(PILL_H), 2, s(PILL_GAP_X))[0];
+            let three_col_w = split_row_rects(ix0, ix1, 0, s(PILL_H), 3, s(PILL_GAP_X))[0];
+            let w2 = two_col_w.right - two_col_w.left;
+            let w3 = three_col_w.right - three_col_w.left;
+            let toggle_lbl_w = (ix1 - ix0) - s(SETTINGS_TOGGLE_W) - s(10);
+
+            unsafe {
+                let dc = OwnedDc(CreateCompatibleDC(None));
+                let f_pill =
+                    FontPair::new(dc.0, s(PILL_CJK_PX), s(PILL_LATIN_PX), FW_MEDIUM.0 as i32);
+                let f_val = FontPair::new(dc.0, s(VAL_CJK_PX), s(VAL_LATIN_PX), FW_MEDIUM.0 as i32);
+                for lang in [Lang::Zh, Lang::En] {
+                    let tr = i18n::strings(lang);
+                    assert!(
+                        measure_runs_width(dc.0, &f_pill, tr.flyout_back_btn)
+                            <= s(SETTINGS_BACK_PILL_W) - s(8),
+                        "back pill overflow for {lang:?} at {dpi} DPI"
+                    );
+                    for label in [
+                        tr.menu_mode_widget,
+                        tr.menu_mode_tray,
+                        tr.menu_lang_zh,
+                        tr.menu_lang_en,
+                    ] {
+                        assert!(
+                            measure_runs_width(dc.0, &f_pill, label) <= w2 - s(8),
+                            "2-col settings pill '{label}' overflow for {lang:?} at {dpi} DPI"
+                        );
+                    }
+                    for label in [
+                        tr.menu_size_compact,
+                        tr.menu_size_standard,
+                        tr.menu_size_large,
+                        tr.menu_poll_5,
+                        tr.menu_poll_10,
+                        tr.menu_poll_15,
+                    ] {
+                        assert!(
+                            measure_runs_width(dc.0, &f_pill, label) <= w3 - s(8),
+                            "3-col settings pill '{label}' overflow for {lang:?} at {dpi} DPI"
+                        );
+                    }
+                    for label in [tr.menu_show_sleeping, tr.menu_autostart] {
+                        assert!(
+                            measure_runs_width(dc.0, &f_val, label) <= toggle_lbl_w,
+                            "toggle row label '{label}' overflow for {lang:?} at {dpi} DPI"
                         );
                     }
                 }

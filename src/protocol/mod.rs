@@ -7,6 +7,7 @@
 pub mod compx17;
 pub mod nordic54;
 pub mod scyrox64;
+pub mod wlmouse;
 
 use std::fmt;
 
@@ -118,6 +119,16 @@ pub struct DriverInfo {
     pub max_polling_rate_hz: Option<u16>,
     /// Runtime `(CID, MID)` identity when reported by the device.
     pub cid_mid: Option<(u8, u8)>,
+    /// WLmouse LOD mode byte preserved on `0x01/0x08` writes (`3` standard / `11` precise / `0`).
+    pub wlmouse_lod_mode: Option<u8>,
+    /// WLmouse `LODMutliGearEnable` capability (`true` on Beast X V2 / Huan M).
+    pub wlmouse_lod_multi: Option<bool>,
+    /// WLmouse Huan / Huan M `0x01/0x97` temporary DPI mode active -> DPI editing stays read-only.
+    pub wlmouse_temp_dpi_lock: bool,
+    /// WLmouse `0x01/0x8D` separate X/Y DPI axes active (preserve Y when editing X).
+    pub wlmouse_separate_axes: bool,
+    /// WLmouse `0x01/0x8C GetDPIMax` reported hardware ceiling (`26000` / `30000` / `50000`).
+    pub wlmouse_dpi_max: Option<u32>,
 }
 
 /// High-frequency mouse parameter write request.
@@ -148,6 +159,8 @@ pub enum WriteParam {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteCaps {
     pub writable: bool,
+    /// Whether DPI stage switching and DPI value editing are allowed (false e.g. under Huan 0x97 temp DPI lock).
+    pub can_edit_dpi: bool,
     pub dpi_min: u32,
     pub dpi_max: u32,
     /// Step size for the Flyout coarse `-` / `+` buttons (`10` for 1-step/10-step sensors, `50` for 50-step).
@@ -259,6 +272,29 @@ pub fn collection_matches(coll: &HidCollection, spec: &DeviceSpec) -> bool {
                 && coll.input_len == 64
                 && coll.output_len == 64
         }
+        ProtocolKind::Wlmouse => {
+            // Strictly isolate Beast X V2 / Huan / Huan M's 512/513-byte LCD transfer channel:
+            // match ONLY `UsagePage 0xFFFF` with Feature Report length in 64..=65 bytes.
+            coll.usage_page == 0xFFFF && (64..=65).contains(&coll.feature_len)
+        }
+        ProtocolKind::Wlmouse4k => {
+            coll.usage_page >= 0xFF00 && coll.input_len == 64 && coll.output_len == 64
+        }
+    }
+}
+
+/// Tie-breaking priority when multiple HID collections on the same USB device match `spec`.
+/// Lower value wins (`0` preferred over `1`). For WLmouse, strictly prefer `usage == 0x0000`.
+pub const fn collection_priority(coll: &HidCollection, spec: &DeviceSpec) -> u8 {
+    match spec.protocol {
+        ProtocolKind::Wlmouse => {
+            if coll.usage == 0x0000 {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -268,6 +304,8 @@ pub fn read_battery(coll: &HidCollection, spec: &DeviceSpec) -> Result<BatteryIn
         ProtocolKind::Compx17 => compx17::read_battery(coll, spec),
         ProtocolKind::Scyrox64 => scyrox64::read_battery(coll, spec),
         ProtocolKind::Nordic54 => nordic54::read_battery(coll, spec),
+        ProtocolKind::Wlmouse => wlmouse::read_battery(coll, spec),
+        ProtocolKind::Wlmouse4k => wlmouse::read_battery_4k(coll, spec),
     }
 }
 
@@ -281,6 +319,8 @@ pub fn read_driver_info(
         ProtocolKind::Compx17 => compx17::read_driver_info(coll, spec),
         ProtocolKind::Scyrox64 => scyrox64::read_driver_info(coll, spec),
         ProtocolKind::Nordic54 => nordic54::read_driver_info(coll, spec),
+        ProtocolKind::Wlmouse => wlmouse::read_driver_info(coll, spec),
+        ProtocolKind::Wlmouse4k => wlmouse::read_driver_info_4k(coll, spec),
     }
 }
 
@@ -290,6 +330,7 @@ pub fn align_dpi_for_device(protocol: ProtocolKind, sensor: SensorKind, dpi: u32
         ProtocolKind::Compx17 => compx17::align_dpi(sensor, dpi),
         ProtocolKind::Scyrox64 => scyrox64::align_dpi(dpi),
         ProtocolKind::Nordic54 => nordic54::align_dpi(dpi),
+        ProtocolKind::Wlmouse | ProtocolKind::Wlmouse4k => wlmouse::align_dpi(sensor, dpi),
     }
 }
 
@@ -305,15 +346,20 @@ pub fn step_dpi_for_device(
         ProtocolKind::Compx17 => compx17::step_dpi_by(sensor, current, delta),
         ProtocolKind::Scyrox64 => scyrox64::step_dpi_by(current, delta),
         ProtocolKind::Nordic54 => nordic54::step_dpi_by(current, delta),
+        ProtocolKind::Wlmouse | ProtocolKind::Wlmouse4k => {
+            wlmouse::step_dpi_by(sensor, current, delta)
+        }
     }
 }
 
-/// Returns the hardware-verified writable capabilities for `spec` + `info` across all 3 protocols.
+/// Returns the hardware-verified writable capabilities for `spec` + `info` across all protocols.
 pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     match spec.protocol {
         ProtocolKind::Compx17 => compx17::write_capabilities(spec, info),
         ProtocolKind::Scyrox64 => scyrox64::write_capabilities(spec, info),
         ProtocolKind::Nordic54 => nordic54::write_capabilities(spec, info),
+        ProtocolKind::Wlmouse => wlmouse::write_capabilities(spec, info),
+        ProtocolKind::Wlmouse4k => WriteCaps::default(),
     }
 }
 
@@ -327,6 +373,10 @@ pub fn plan_write(
         ProtocolKind::Compx17 => compx17::plan_write(spec, info, param),
         ProtocolKind::Scyrox64 => scyrox64::plan_write(spec, info, param),
         ProtocolKind::Nordic54 => nordic54::plan_write(spec, info, param),
+        ProtocolKind::Wlmouse => wlmouse::plan_write(spec, info, param),
+        ProtocolKind::Wlmouse4k => Err(ProtocolError::Unsupported(
+            "WLmouse Beast X 4K is read-only in this release",
+        )),
     }
 }
 
@@ -342,6 +392,10 @@ pub fn write_param_and_readback(
         ProtocolKind::Compx17 => compx17::write_param_and_readback(coll, spec, info, param),
         ProtocolKind::Scyrox64 => scyrox64::write_param_and_readback(coll, spec, info, param),
         ProtocolKind::Nordic54 => nordic54::write_param_and_readback(coll, spec, info, param),
+        ProtocolKind::Wlmouse => wlmouse::write_param_and_readback(coll, spec, info, param),
+        ProtocolKind::Wlmouse4k => Err(ProtocolError::Unsupported(
+            "WLmouse Beast X 4K is read-only in this release",
+        )),
     }
 }
 
@@ -356,5 +410,9 @@ pub fn write_param_with_trace(
         ProtocolKind::Compx17 => compx17::write_param_with_trace(coll, spec, info, param),
         ProtocolKind::Scyrox64 => scyrox64::write_param_with_trace(coll, spec, info, param),
         ProtocolKind::Nordic54 => nordic54::write_param_with_trace(coll, spec, info, param),
+        ProtocolKind::Wlmouse => wlmouse::write_param_with_trace(coll, spec, info, param),
+        ProtocolKind::Wlmouse4k => Err(ProtocolError::Unsupported(
+            "WLmouse Beast X 4K is read-only in this release",
+        )),
     }
 }

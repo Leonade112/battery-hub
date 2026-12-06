@@ -30,8 +30,8 @@ use crate::battery_state::{
 use crate::hid::{HidCollection, enumerate_hid};
 use crate::i18n::Lang;
 use crate::protocol::{
-    BatteryInfo, DriverInfo, WriteParam, collection_matches, plan_write, read_battery,
-    read_driver_info, write_capabilities, write_param_with_trace,
+    BatteryInfo, DriverInfo, WriteParam, collection_matches, collection_priority, plan_write,
+    read_battery, read_driver_info, write_capabilities, write_param_with_trace,
 };
 use crate::registry::{
     Brand, ConnectionMode, CustomDevice, DeviceSpec, ProtocolKind, SensorKind,
@@ -365,7 +365,12 @@ fn run_once(verbose_raw: bool, lang: Lang) {
     let cache_path = default_cache_path();
     let mut cache = BatteryCache::load_file(&cache_path);
     let now = now_unix_secs();
-    let colls = enumerate_hid();
+    let mut colls = enumerate_hid();
+    colls.sort_by_key(|c| {
+        resolve_device(c.vid, c.pid, &custom)
+            .map(|r| collection_priority(c, &r.spec))
+            .unwrap_or(1)
+    });
 
     let mut targets: Vec<(&HidCollection, DeviceSpec, String, bool)> = Vec::new();
     let mut seen_instances: Vec<String> = Vec::new();
@@ -670,6 +675,51 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
                 Some((1, 1)),
                 vec![400, 800, 1600, 3200],
             ),
+            "wlmouse" | "wl" | "beast" | "beastx" => (
+                Brand::Wlmouse,
+                ProtocolKind::Wlmouse,
+                if wired { 0xA871 } else { 0xA870 },
+                SensorKind::Wlmouse30k,
+                "WLmouse Beast X Pro (simulated)",
+                None,
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "wlmouse_v2" | "wlv2" | "beastxv2" | "huanm" => (
+                Brand::Wlmouse,
+                ProtocolKind::Wlmouse,
+                if wired { 0xA857 } else { 0xA856 },
+                SensorKind::Wlmouse50k,
+                "WLmouse Beast X V2 (simulated)",
+                None,
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "wlmouse_26k" | "beast8k" => (
+                Brand::Wlmouse,
+                ProtocolKind::Wlmouse,
+                if wired { 0xA884 } else { 0xA883 },
+                SensorKind::Wlmouse26k,
+                "WLmouse Beast X 8K (simulated)",
+                None,
+                vec![400, 800, 1600, 3200, 6400, 12800],
+            ),
+            "wlmouse_1k" => (
+                Brand::Wlmouse,
+                ProtocolKind::Wlmouse,
+                0xA882,
+                SensorKind::Wlmouse30k,
+                "WLmouse 1K Receiver (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "wlmouse4k" | "wl4k" | "beast4k" => (
+                Brand::Wlmouse,
+                ProtocolKind::Wlmouse4k,
+                if wired { 0xA888 } else { 0xA887 },
+                SensorKind::Wlmouse26k,
+                "WLmouse Beast X 4K (simulated read-only)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
             _ => (
                 Brand::Pulsar,
                 ProtocolKind::Compx17,
@@ -686,6 +736,7 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
             (Brand::Atk, _) => 0x373B,
             (Brand::Scyrox, ProtocolKind::Scyrox64) => 0x395A,
             (Brand::Scyrox, _) => 0x3554,
+            (Brand::Wlmouse, _) => 0x36A7,
         },
         pid,
         default_name: name,
@@ -702,14 +753,27 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         (ProtocolKind::Scyrox64 | ProtocolKind::Nordic54, _) => 8000,
         (ProtocolKind::Compx17, true) => 1000,
         (ProtocolKind::Compx17, false) => 8000,
+        (ProtocolKind::Wlmouse | ProtocolKind::Wlmouse4k, _) => {
+            crate::registry::wlmouse_max_polling_hz(pid, spec.connection)
+        }
     };
+    let lod_multi = (protocol == ProtocolKind::Wlmouse).then_some(sensor == SensorKind::Wlmouse50k);
+    let wl_dpi_max = (protocol == ProtocolKind::Wlmouse).then_some(match sensor {
+        SensorKind::Wlmouse50k => 50_000,
+        SensorKind::Wlmouse26k => 26_000,
+        _ => 30_000,
+    });
     let info = DriverInfo {
         detected_model: Some(name),
         active_dpi: Some(800),
         active_dpi_stage: Some(2),
         dpi_stages: Some(stages),
         polling_rate_hz: Some(if max_hz >= 2000 { 2000 } else { 1000 }),
-        lod_mm: Some(0.7),
+        lod_mm: Some(if sensor == SensorKind::Wlmouse26k {
+            1.0
+        } else {
+            0.7
+        }),
         sleep_secs: Some(30),
         debounce_ms: Some(4),
         motion_sync: Some(false),
@@ -719,6 +783,15 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         sensor_kind: Some(sensor),
         max_polling_rate_hz: Some(max_hz),
         cid_mid,
+        wlmouse_lod_mode: (protocol == ProtocolKind::Wlmouse).then_some(
+            if sensor == SensorKind::Wlmouse50k {
+                3
+            } else {
+                0
+            },
+        ),
+        wlmouse_lod_multi: lod_multi,
+        wlmouse_dpi_max: wl_dpi_max,
         ..Default::default()
     };
     (spec, info)
@@ -750,8 +823,14 @@ fn run_set_dry_run(args: &[String], lang: Lang) -> ExitCode {
     // Prefer live connected CompX17 mouse (read-only query) unless `--sensor` explicitly requested.
     let (spec, info, source) = if sensor_override.is_none() && !force_wired {
         let custom = load_custom_devices_next_to_exe();
+        let mut colls = enumerate_hid();
+        colls.sort_by_key(|c| {
+            resolve_device(c.vid, c.pid, &custom)
+                .map(|r| collection_priority(c, &r.spec))
+                .unwrap_or(1)
+        });
         let mut live: Option<(DeviceSpec, DriverInfo)> = None;
-        for c in enumerate_hid() {
+        for c in colls {
             let Some(resolved) = resolve_device(c.vid, c.pid, &custom) else {
                 continue;
             };
@@ -867,8 +946,14 @@ fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
     }
 
     let custom = load_custom_devices_next_to_exe();
+    let mut colls = enumerate_hid();
+    colls.sort_by_key(|c| {
+        resolve_device(c.vid, c.pid, &custom)
+            .map(|r| collection_priority(c, &r.spec))
+            .unwrap_or(1)
+    });
     let mut target: Option<(HidCollection, DeviceSpec, DriverInfo)> = None;
-    for c in enumerate_hid() {
+    for c in colls {
         let Some(resolved) = resolve_device(c.vid, c.pid, &custom) else {
             continue;
         };

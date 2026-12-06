@@ -605,6 +605,7 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     }
     WriteCaps {
         writable: true,
+        can_edit_dpi: true,
         dpi_min: DPI_MIN,
         dpi_max: DPI_MAX,
         dpi_button_step: 10,
