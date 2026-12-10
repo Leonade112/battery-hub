@@ -57,7 +57,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::i18n::{self, Lang};
 use crate::protocol::{
-    DriverInfo, WriteCaps, WriteParam, align_dpi_for_device, step_dpi_for_device,
+    DriverInfo, PerfLockReason, WriteCaps, WriteParam, align_dpi_for_device, step_dpi_for_device,
 };
 use crate::registry::{ConnectionMode, ProtocolKind, SensorKind};
 use crate::settings::{DisplayMode, WidgetSize};
@@ -88,6 +88,8 @@ const DRAWER_INSET_X: i32 = 8;
 const PILL_H: i32 = 26;
 const PILL_GAP_X: i32 = 5;
 const PILL_GAP_Y: i32 = 6;
+const DRAWER_HINT_GAP: i32 = 5;
+const DRAWER_HINT_H: i32 = 15;
 
 // Optical font heights (at 96 DPI): every ASCII/Latin/digit run uses Segoe UI Variable Text at
 // one unified size across both ZH & EN modes; only CJK ideograph/punctuation runs use Microsoft
@@ -129,6 +131,7 @@ pub enum ParamKind {
     Lod,
     Sleep,
     Debounce,
+    Turbo20k,
     Sensor,
     Firmware,
 }
@@ -360,7 +363,7 @@ pub fn format_connection_badge(
 /// gracefully omitting unsupported (`None`) fields.
 pub fn build_param_items(info: &DriverInfo, lang: Lang) -> Vec<(ParamKind, &'static str, String)> {
     let tr = i18n::strings(lang);
-    let mut items = Vec::with_capacity(7);
+    let mut items = Vec::with_capacity(9);
 
     if let Some(dpi) = info.active_dpi {
         let val = i18n::format_dpi_compact(
@@ -386,6 +389,14 @@ pub fn build_param_items(info: &DriverInfo, lang: Lang) -> Vec<(ParamKind, &'sta
     }
     if let Some(ms) = info.debounce_ms {
         items.push((ParamKind::Debounce, tr.param_debounce, format!("{ms} ms")));
+    }
+    if let Some(turbo) = info.turbo_20k {
+        let label = if turbo {
+            tr.turbo_val_on
+        } else {
+            tr.turbo_val_off
+        };
+        items.push((ParamKind::Turbo20k, tr.param_turbo_20k, label.to_string()));
     }
 
     let mut sensor_flags = Vec::new();
@@ -478,12 +489,27 @@ fn approx_halfwidth_units(s: &str) -> usize {
 
 fn layout_param_rows(items: Vec<(ParamKind, &'static str, String)>) -> Vec<GridRow> {
     let mut normal = Vec::new();
+    let mut turbo: Option<(ParamKind, &'static str, String)> = None;
     let mut wide = Vec::new();
     for item in items {
-        if item.0 == ParamKind::Sensor || approx_halfwidth_units(&item.2) > 20 {
+        if item.0 == ParamKind::Turbo20k {
+            turbo = Some(item);
+        } else if item.0 == ParamKind::Sensor || approx_halfwidth_units(&item.2) > 20 {
             wide.push(item);
         } else {
             normal.push(item);
+        }
+    }
+    // Keep the 2-column grid visually balanced with zero awkward half-empty rows:
+    // - If `normal` has an odd count (e.g. 5 items when firmware is absent), pair `20K Mode`
+    //   into the trailing right column (`[Debounce | 20K Mode]`).
+    // - If `normal` has an even count (e.g. classic 6-tile grid: DPI/Polling, LOD/Sleep,
+    //   Debounce/Firmware), give `20K Mode` a clean full-width row directly above `Sensor`.
+    if let Some(t) = turbo {
+        if normal.len() % 2 == 1 {
+            normal.push(t);
+        } else {
+            wide.insert(0, t);
         }
     }
     let mut rows = Vec::new();
@@ -506,15 +532,21 @@ fn layout_param_rows(items: Vec<(ParamKind, &'static str, String)>) -> Vec<GridR
     rows
 }
 
-/// Returns `true` when `kind` on `card` is hardware-verified writable and can expand an editor.
+/// Returns `true` when `kind` on `card` can expand an inline drawer (either hardware-verified
+/// writable or carrying an explicit read-only lock explanation for `20K Mode`).
 fn is_param_editable(card: &FlyoutCard, kind: ParamKind) -> bool {
-    if !card.online || !card.caps.writable {
+    if !card.online {
         return false;
     }
     let Some(info) = card.driver.as_ref() else {
         return false;
     };
     match kind {
+        ParamKind::Turbo20k => {
+            (card.caps.writable && card.caps.can_turbo_20k)
+                || (info.turbo_20k.is_some() && card.caps.turbo_20k_lock.is_some())
+        }
+        _ if !card.caps.writable => false,
         ParamKind::Dpi => {
             card.caps.can_edit_dpi && info.active_dpi.is_some() && info.active_dpi_stage.is_some()
         }
@@ -559,7 +591,11 @@ fn drawer_pill_rows(card: &FlyoutCard, kind: ParamKind) -> i32 {
                 1
             }
         }
-        ParamKind::Polling | ParamKind::Sleep | ParamKind::Debounce | ParamKind::Sensor => 1,
+        ParamKind::Polling
+        | ParamKind::Sleep
+        | ParamKind::Debounce
+        | ParamKind::Turbo20k
+        | ParamKind::Sensor => 1,
         ParamKind::Firmware => 0,
     }
 }
@@ -570,10 +606,16 @@ fn drawer_logical_height(card: &FlyoutCard, kind: ParamKind) -> i32 {
     if rows <= 0 {
         return 0;
     }
+    let hint_extra = if kind == ParamKind::Turbo20k {
+        DRAWER_HINT_GAP + DRAWER_HINT_H
+    } else {
+        0
+    };
     DRAWER_TOP_GAP
         + DRAWER_PAD_TOP
         + rows * PILL_H
         + (rows - 1) * PILL_GAP_Y
+        + hint_extra
         + DRAWER_PAD_BOT
         + DRAWER_BOT_GAP
 }
@@ -1786,6 +1828,20 @@ fn build_flyout_hit_boxes(
                                 });
                             }
                         }
+                        ParamKind::Turbo20k => {
+                            if card.caps.writable && card.caps.can_turbo_20k {
+                                let rects = split_row_rects(dx0, dx1, py, pill_h, 2, gap_x);
+                                for (val, rc) in [false, true].into_iter().zip(rects) {
+                                    hit_boxes.push(HitBox {
+                                        rect: rc,
+                                        action: HitAction::Write(
+                                            card_idx,
+                                            WriteParam::Turbo20k(val),
+                                        ),
+                                    });
+                                }
+                            }
+                        }
                         ParamKind::Sensor => {
                             let mut params: Vec<WriteParam> = Vec::with_capacity(3);
                             if card.caps.can_motion_sync {
@@ -2081,6 +2137,7 @@ fn remap_expanded_after_cards_update(
 fn draw_expanded_drawer(
     hdc: HDC,
     f_pill: &FontPair,
+    f_key: &FontPair,
     card: &FlyoutCard,
     card_idx: usize,
     kind: ParamKind,
@@ -2247,6 +2304,62 @@ fn draw_expanded_drawer(
                 );
                 hit_boxes.push(HitBox { rect: rc, action });
             }
+        }
+        ParamKind::Turbo20k => {
+            let writable = card.caps.writable && card.caps.can_turbo_20k;
+            let cur = info.turbo_20k;
+            let rects = split_row_rects(dx0, dx1, py, pill_h, 2, gap_x);
+            for ((val, label), rc) in [(false, tr.turbo_pill_off), (true, tr.turbo_pill_on)]
+                .into_iter()
+                .zip(rects)
+            {
+                if writable {
+                    let action = HitAction::Write(card_idx, WriteParam::Turbo20k(val));
+                    draw_pill(
+                        hdc,
+                        f_pill,
+                        rc,
+                        label,
+                        cur == Some(val),
+                        hovered_action == Some(action),
+                        th,
+                        dpi,
+                    );
+                    hit_boxes.push(HitBox { rect: rc, action });
+                } else {
+                    draw_pill_disabled(hdc, f_pill, rc, label, cur == Some(val), th, dpi);
+                }
+            }
+            let hint_top = py + pill_h + s(DRAWER_HINT_GAP);
+            let hint_rc = RECT {
+                left: dx0,
+                top: hint_top,
+                right: dx1,
+                bottom: hint_top + s(DRAWER_HINT_H),
+            };
+            let hint = if writable {
+                if card.caps.turbo_links_perf_mode {
+                    tr.turbo_hint_linked
+                } else {
+                    tr.turbo_hint_20k
+                }
+            } else {
+                i18n::perf_lock_hint(
+                    card.caps
+                        .turbo_20k_lock
+                        .unwrap_or(PerfLockReason::FirmwareUnsupported),
+                    lang,
+                )
+            };
+            draw_runs(
+                hdc,
+                f_key,
+                hint,
+                hint_rc,
+                th.text_secondary,
+                TextAlign::Left,
+                true,
+            );
         }
         ParamKind::Sensor => {
             let mut toggles: Vec<(&'static str, bool, WriteParam)> = Vec::with_capacity(3);
@@ -3768,6 +3881,7 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
                                 let (dh, edit_rc) = draw_expanded_drawer(
                                     mem.0,
                                     &f_pill,
+                                    &f_key,
                                     card,
                                     card_idx,
                                     ex_kind,
@@ -4770,7 +4884,15 @@ unsafe extern "system" fn flyout_wndproc(
                         cancel_dpi_hold(hwnd, st);
                         cancel_dpi_debounce(hwnd, st);
                         st.collapse_after_write = false;
-                        queue_write_param(hwnd, st, card_idx, param);
+                        // Avoid wearing mouse flash when re-clicking the already active 20K toggle pill.
+                        let already_active = st
+                            .cards
+                            .get(card_idx)
+                            .and_then(|c| c.driver.as_ref())
+                            .is_some_and(|info| matches!(param, WriteParam::Turbo20k(en) if info.turbo_20k == Some(en)));
+                        if !already_active {
+                            queue_write_param(hwnd, st, card_idx, param);
+                        }
                     }
                     HitAction::DpiStep(_, _) => {
                         // Handled on `WM_LBUTTONDOWN` (with hold-to-repeat + debounced write).
@@ -5887,6 +6009,268 @@ mod tests {
                         assert!(
                             measure_runs_width(dc.0, &f_val, label) <= toggle_lbl_w,
                             "toggle row label '{label}' overflow for {lang:?} at {dpi} DPI"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turbo_20k_drawer_and_balanced_grid_layout_fit_at_96_and_144_dpi() {
+        use crate::protocol::SensorMode;
+
+        let base_info = DriverInfo {
+            active_dpi: Some(800),
+            active_dpi_stage: Some(2),
+            dpi_stages: Some(vec![400, 800, 1600]),
+            polling_rate_hz: Some(2000),
+            lod_mm: Some(0.7),
+            sleep_secs: Some(60),
+            debounce_ms: Some(4),
+            motion_sync: Some(false),
+            angle_snapping: Some(false),
+            ripple_control: Some(false),
+            mouse_firmware: Some("v5.09".into()),
+            dongle_firmware: Some("v5.08".into()),
+            // Even when protocol reports `sensor_mode` for CLI diagnostics, Flyout MUST NOT display it.
+            sensor_mode: Some(SensorMode::Corded),
+            turbo_20k: None,
+            ..Default::default()
+        };
+
+        // 1. Device without 20K: classic compact 6-tile grid (3 full 2-col rows) + full-width Sensor (4 rows).
+        let base_items = build_param_items(&base_info, Lang::Zh);
+        assert!(!base_items.iter().any(|(k, _, _)| *k == ParamKind::Turbo20k));
+        let base_rows = layout_param_rows(base_items);
+        assert_eq!(base_rows.len(), 4);
+        assert!(
+            base_rows[..3]
+                .iter()
+                .all(|r| !r.full_width && r.right.is_some())
+        );
+        assert!(base_rows[3].full_width && base_rows[3].left.0 == ParamKind::Sensor);
+
+        // 2. Device WITH 20K + Firmware (6 normal items -> even): 20K becomes a clean full-width row
+        // directly above Sensor so there is NEVER an awkward half-empty 2-column row!
+        let mut info_with_20k = base_info.clone();
+        info_with_20k.turbo_20k = Some(true);
+        let rows_with_fw = layout_param_rows(build_param_items(&info_with_20k, Lang::Zh));
+        assert_eq!(rows_with_fw.len(), 5);
+        assert!(
+            rows_with_fw[..3]
+                .iter()
+                .all(|r| !r.full_width && r.right.is_some())
+        );
+        assert!(rows_with_fw[3].full_width && rows_with_fw[3].left.0 == ParamKind::Turbo20k);
+        assert!(rows_with_fw[4].full_width && rows_with_fw[4].left.0 == ParamKind::Sensor);
+
+        // 3. Device WITH 20K and WITHOUT Firmware (5 normal items -> odd): 20K pairs cleanly
+        // into row 3's right column (`[Debounce | 20K Mode]`), keeping 4 compact balanced rows!
+        let mut info_no_fw = info_with_20k.clone();
+        info_no_fw.mouse_firmware = None;
+        info_no_fw.dongle_firmware = None;
+        let rows_no_fw = layout_param_rows(build_param_items(&info_no_fw, Lang::Zh));
+        assert_eq!(rows_no_fw.len(), 4);
+        assert!(
+            rows_no_fw[..3]
+                .iter()
+                .all(|r| !r.full_width && r.right.is_some())
+        );
+        assert_eq!(rows_no_fw[2].left.0, ParamKind::Debounce);
+        assert_eq!(rows_no_fw[2].right.as_ref().unwrap().0, ParamKind::Turbo20k);
+        assert!(rows_no_fw[3].full_width && rows_no_fw[3].left.0 == ParamKind::Sensor);
+
+        // 4. Writable Turbo20k drawer height, card delta & hit boxes.
+        let card_writable = FlyoutCard {
+            device_key: "wl_v2".into(),
+            hid_path: None,
+            vid_pid: (0x36A7, 0xA856),
+            name: "WLmouse Beast X V2".into(),
+            percent: Some(88),
+            voltage_mv: None,
+            charging: false,
+            online: true,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Wlmouse,
+            driver: Some(info_with_20k),
+            caps: WriteCaps {
+                writable: true,
+                polling_rates: vec![1000, 2000, 4000, 8000],
+                can_turbo_20k: true,
+                turbo_links_perf_mode: true,
+                ..Default::default()
+            },
+            loading_driver: false,
+        };
+
+        let expected_h = DRAWER_TOP_GAP
+            + DRAWER_PAD_TOP
+            + PILL_H
+            + DRAWER_HINT_GAP
+            + DRAWER_HINT_H
+            + DRAWER_PAD_BOT
+            + DRAWER_BOT_GAP;
+        assert_eq!(
+            drawer_logical_height(&card_writable, ParamKind::Turbo20k),
+            expected_h
+        );
+        assert_eq!(
+            card_logical_height(
+                &card_writable,
+                0,
+                Some(ExpandedSection {
+                    card_idx: 0,
+                    kind: ParamKind::Turbo20k,
+                }),
+                Lang::Zh
+            ),
+            card_logical_height(&card_writable, 0, None, Lang::Zh) + expected_h
+        );
+
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let m_turbo = compute_flyout_metrics(
+            std::slice::from_ref(&card_writable),
+            Some(ExpandedSection {
+                card_idx: 0,
+                kind: ParamKind::Turbo20k,
+            }),
+            work,
+            96,
+            Lang::Zh,
+        );
+        let (boxes_turbo, _) = build_flyout_hit_boxes(
+            std::slice::from_ref(&card_writable),
+            Some(ExpandedSection {
+                card_idx: 0,
+                kind: ParamKind::Turbo20k,
+            }),
+            m_turbo.width,
+            m_turbo.viewport_height,
+            0,
+            96,
+            Lang::Zh,
+        );
+        assert!(
+            boxes_turbo
+                .iter()
+                .any(|hb| hb.action == HitAction::Write(0, WriteParam::Turbo20k(false)))
+        );
+        assert!(
+            boxes_turbo
+                .iter()
+                .any(|hb| hb.action == HitAction::Write(0, WriteParam::Turbo20k(true)))
+        );
+
+        // 5. Read-only locked Turbo20k (e.g. unverified ATK sub-model): drawer opens to explain
+        // the read-only guard, while registering ZERO write hit boxes!
+        let mut info_ro = base_info;
+        info_ro.turbo_20k = Some(false);
+        let card_ro = FlyoutCard {
+            device_key: "atk_unv".into(),
+            hid_path: None,
+            vid_pid: (0x373B, 0x11D9),
+            name: "ATK F1 Ultimate 2.0+".into(),
+            percent: Some(72),
+            voltage_mv: None,
+            charging: false,
+            online: true,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            driver: Some(info_ro),
+            caps: WriteCaps {
+                writable: true,
+                can_turbo_20k: false,
+                turbo_20k_lock: Some(PerfLockReason::UnverifiedModel),
+                ..Default::default()
+            },
+            loading_driver: false,
+        };
+        assert!(is_param_editable(&card_ro, ParamKind::Turbo20k));
+        let m_ro = compute_flyout_metrics(
+            std::slice::from_ref(&card_ro),
+            Some(ExpandedSection {
+                card_idx: 0,
+                kind: ParamKind::Turbo20k,
+            }),
+            work,
+            96,
+            Lang::En,
+        );
+        let (boxes_ro, _) = build_flyout_hit_boxes(
+            std::slice::from_ref(&card_ro),
+            Some(ExpandedSection {
+                card_idx: 0,
+                kind: ParamKind::Turbo20k,
+            }),
+            m_ro.width,
+            m_ro.viewport_height,
+            0,
+            96,
+            Lang::En,
+        );
+        assert!(
+            !boxes_ro
+                .iter()
+                .any(|hb| matches!(hb.action, HitAction::Write(_, _))),
+            "read-only locked 20K drawer must never register write hit boxes"
+        );
+
+        // 6. 96 & 144 DPI pixel-width fit checks for all ZH/EN 20K keys, pills, hints & lock lines.
+        for &dpi in &[96u32, 144u32] {
+            let s = |v: i32| scale_px(v, dpi);
+            let ix0 = s(12) + s(14);
+            let ix1 = s(FLYOUT_LOGICAL_WIDTH) - s(12) - s(14);
+            let col_w = ((ix1 - ix0) - s(10)) / 2;
+            let dx0 = ix0 + s(DRAWER_INSET_X);
+            let dx1 = ix1 - s(DRAWER_INSET_X);
+            let drawer_inner_w = dx1 - dx0;
+            let pill2_w = {
+                let r = split_row_rects(dx0, dx1, 0, s(PILL_H), 2, s(PILL_GAP_X))[0];
+                r.right - r.left
+            };
+            unsafe {
+                let dc = OwnedDc(CreateCompatibleDC(None));
+                let f_key =
+                    FontPair::new(dc.0, s(KEY_CJK_PX), s(KEY_LATIN_PX), FW_REGULAR.0 as i32);
+                let f_val = FontPair::new(dc.0, s(VAL_CJK_PX), s(VAL_LATIN_PX), FW_MEDIUM.0 as i32);
+                let f_pill =
+                    FontPair::new(dc.0, s(PILL_CJK_PX), s(PILL_LATIN_PX), FW_MEDIUM.0 as i32);
+                for lang in [Lang::Zh, Lang::En] {
+                    let tr = i18n::strings(lang);
+                    assert!(
+                        measure_runs_width(dc.0, &f_key, tr.param_turbo_20k) <= col_w,
+                        "param key '{}' overflow for {lang:?} at {dpi} DPI",
+                        tr.param_turbo_20k
+                    );
+                    for val in [tr.turbo_val_off, tr.turbo_val_on] {
+                        assert!(
+                            measure_runs_width(dc.0, &f_val, val) <= col_w,
+                            "20K grid value '{val}' overflow for {lang:?} at {dpi} DPI"
+                        );
+                    }
+                    for lbl in [tr.turbo_pill_off, tr.turbo_pill_on] {
+                        assert!(
+                            measure_runs_width(dc.0, &f_pill, lbl) <= pill2_w - s(8),
+                            "2-col 20K pill '{lbl}' overflow for {lang:?} at {dpi} DPI"
+                        );
+                    }
+                    for hint in [
+                        tr.turbo_hint_20k,
+                        tr.turbo_hint_linked,
+                        tr.lock_unverified,
+                        tr.lock_readonly_proto,
+                        tr.lock_fw_unsupported,
+                    ] {
+                        let w = measure_runs_width(dc.0, &f_key, hint);
+                        assert!(
+                            w <= drawer_inner_w,
+                            "drawer hint '{hint}' width {w}px exceeds {drawer_inner_w}px for {lang:?} at {dpi} DPI"
                         );
                     }
                 }

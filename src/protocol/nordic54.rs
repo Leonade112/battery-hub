@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::hid::{HidCollection, HidHandle, enumerate_hid};
 use crate::protocol::{
-    BatteryInfo, DriverInfo, PlannedWrite, ProtocolError, RawFrame, WriteCaps, WriteParam,
-    WriteTraceReport, WriteTraceStep, collection_matches,
+    BatteryInfo, DriverInfo, PerfLockReason, PerfRawDiag, PlannedWrite, ProtocolError, RawFrame,
+    SensorMode, WriteCaps, WriteParam, WriteTraceReport, WriteTraceStep, collection_matches,
 };
 use crate::registry::{Brand, ConnectionMode, DeviceSpec};
 
@@ -41,8 +41,12 @@ const CMD_SET_DEBOUNCE: u8 = 22;
 const CMD_GET_ADDRESS_DATA: u8 = 23;
 const CMD_GET_DEVICE_TYPE: u8 = 26;
 const CMD_GET_DEVICE_VERSION: u8 = 28;
+const CMD_SET_SENSOR_MODEL: u8 = 31;
 const CMD_MOUSE_CID_MID: u8 = 74;
 const CMD_GET_DONGLE_VERSION: u8 = 136;
+
+// Verified BITMOUSE single-byte address settings (`om_bitmouse_index.ts` `BITMOUSE_ADDRESS`)
+const ADDR_SENSOR_MODEL: u16 = 74;
 
 // Verified BITMOUSE DPI table layout (`cmd 23`, 7 chunks of 10 bytes from address 1)
 const DPI_BLOCK_START_ADDR: u16 = 1;
@@ -179,6 +183,27 @@ pub fn encode_polling_rate(hz: u16) -> Option<u8> {
         8000 => Some(4),
         4000 => Some(5),
         2000 => Some(6),
+        _ => None,
+    }
+}
+
+/// Decodes BITMOUSE `address 74` (`sensorModel`) into `SensorMode`:
+/// `0 = Basic/Eco (Standard)`, `4 = Athletics/High (Competitive)`, `5 = Athletics MAX 20K (Extreme)`.
+pub const fn decode_sensor_mode(code: u8) -> Option<SensorMode> {
+    match code {
+        0 => Some(SensorMode::Standard),
+        4 => Some(SensorMode::Competitive),
+        5 => Some(SensorMode::Extreme),
+        _ => None,
+    }
+}
+
+/// Encodes `SensorMode` into BITMOUSE `cmd 31` (`setSensorModel`) byte code (`0 / 4 / 5`).
+pub const fn encode_sensor_mode(mode: SensorMode) -> Option<u8> {
+    match mode {
+        SensorMode::Standard => Some(0),
+        SensorMode::Competitive => Some(4),
+        SensorMode::Extreme => Some(5),
         _ => None,
     }
 }
@@ -401,6 +426,12 @@ fn exchange_cmd(
     .ok()
 }
 
+fn read_address_byte(dev: &HidHandle, target: u8, addr: u16) -> Option<u8> {
+    let payload = [(addr & 0xFF) as u8, ((addr >> 8) & 0xFF) as u8, 1];
+    let reply = exchange_cmd(dev, CMD_GET_ADDRESS_DATA, 10, 13, target, &payload, 500)?;
+    reply.get(ADDRESS_DATA_HEADER).copied()
+}
+
 fn read_dpi_block(dev: &HidHandle, target: u8) -> Option<BitmouseDpiBlock> {
     let mut raw = Vec::with_capacity(DPI_BLOCK_CHUNKS * DPI_BLOCK_CHUNK_LEN);
     for chunk_idx in 0..DPI_BLOCK_CHUNKS {
@@ -547,6 +578,17 @@ pub fn read_driver_info(
         }
     }
 
+    // 6. Read sensor performance mode (`address 74`, 1 byte via `cmd 23`: 0=Basic, 4=Competitive, 5=Extreme 20K).
+    if let Some(raw_mode) = read_address_byte(&dev, target, ADDR_SENSOR_MODEL) {
+        let mut perf_raw = PerfRawDiag::default();
+        perf_raw.set_mode("addr74", &[raw_mode]);
+        info.perf_raw = Some(perf_raw);
+        if let Some(mode) = decode_sensor_mode(raw_mode) {
+            info.sensor_mode = Some(mode);
+            info.turbo_20k = Some(mode == SensorMode::Extreme);
+        }
+    }
+
     Ok(info)
 }
 
@@ -554,7 +596,11 @@ pub fn read_driver_info(
 /// Unverified/unknown sub-models or fields that failed to read back safely stay read-only.
 pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     if !is_verified_bitmouse_pid(spec.brand, spec.pid) {
-        return WriteCaps::default();
+        return WriteCaps {
+            sensor_mode_lock: info.sensor_mode.map(|_| PerfLockReason::UnverifiedModel),
+            turbo_20k_lock: info.turbo_20k.map(|_| PerfLockReason::UnverifiedModel),
+            ..WriteCaps::default()
+        };
     }
     if info.active_dpi.is_none() && info.polling_rate_hz.is_none() {
         return WriteCaps::default();
@@ -604,6 +650,19 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_motion_sync: info.motion_sync.is_some(),
         can_angle_snapping: info.angle_snapping.is_some(),
         can_ripple_control: info.ripple_control.is_some(),
+        sensor_modes: if info.sensor_mode.is_some() {
+            vec![
+                SensorMode::Standard,
+                SensorMode::Competitive,
+                SensorMode::Extreme,
+            ]
+        } else {
+            Vec::new()
+        },
+        sensor_mode_lock: None,
+        can_turbo_20k: info.turbo_20k.is_some(),
+        turbo_20k_lock: None,
+        turbo_links_perf_mode: false,
     }
 }
 
@@ -774,6 +833,39 @@ fn plan_write_with_dpi_block(
                 needs_reconnect_delay: false,
             })
         }
+        WriteParam::SensorMode(mode) => {
+            if info.sensor_mode.is_none() {
+                return Err(ProtocolError::Unsupported(
+                    "sensor mode (address 74) not confirmed on this device",
+                ));
+            }
+            let code = encode_sensor_mode(mode).ok_or(ProtocolError::InvalidParam(
+                "Nordic54 supports only standard / competitive / extreme sensor modes",
+            ))?;
+            let frame = build_cmd_frame(CMD_SET_SENSOR_MODEL, 3, 1, target, &[code]);
+            Ok(PlannedWrite {
+                summary: format!(
+                    "Nordic54 SensorMode = {} (code {code}) @ cmd 31",
+                    mode.cli_name()
+                ),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::Turbo20k(enabled) => {
+            if info.turbo_20k.is_none() {
+                return Err(ProtocolError::Unsupported(
+                    "20K sensor mode (address 74) not confirmed on this device",
+                ));
+            }
+            let code = if enabled { 5u8 } else { 0u8 };
+            let frame = build_cmd_frame(CMD_SET_SENSOR_MODEL, 3, 1, target, &[code]);
+            Ok(PlannedWrite {
+                summary: format!("Nordic54 20K Turbo = {enabled} (code {code}) @ cmd 31"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
     }
 }
 
@@ -811,6 +903,8 @@ pub fn driver_info_matches_param(info: &DriverInfo, param: WriteParam) -> bool {
         WriteParam::MotionSync(en) => info.motion_sync == Some(en),
         WriteParam::AngleSnapping(en) => info.angle_snapping == Some(en),
         WriteParam::RippleControl(en) => info.ripple_control == Some(en),
+        WriteParam::SensorMode(mode) => info.sensor_mode == Some(mode),
+        WriteParam::Turbo20k(en) => info.turbo_20k == Some(en),
     }
 }
 
@@ -1151,5 +1245,84 @@ mod tests {
         };
         assert!(!write_capabilities(&unknown, &info).writable);
         assert!(plan_write(&unknown, &info, WriteParam::PollingRateHz(1000)).is_err());
+    }
+
+    #[test]
+    fn sensor_mode_addr74_codec_cmd31_and_unverified_guard() {
+        use crate::registry::{Brand, ConnectionMode, ProtocolKind, SensorKind};
+
+        assert_eq!(decode_sensor_mode(0), Some(SensorMode::Standard));
+        assert_eq!(decode_sensor_mode(4), Some(SensorMode::Competitive));
+        assert_eq!(decode_sensor_mode(5), Some(SensorMode::Extreme));
+        for bad in [1u8, 2, 3, 6, 0xFF] {
+            assert_eq!(decode_sensor_mode(bad), None);
+        }
+        assert_eq!(encode_sensor_mode(SensorMode::Standard), Some(0));
+        assert_eq!(encode_sensor_mode(SensorMode::Competitive), Some(4));
+        assert_eq!(encode_sensor_mode(SensorMode::Extreme), Some(5));
+        assert_eq!(encode_sensor_mode(SensorMode::LowPower), None);
+
+        let spec = DeviceSpec {
+            vid: 0x373B,
+            pid: 0x1304,
+            default_name: "ATK F1 V2",
+            brand: Brand::Atk,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Nordic54,
+            default_sensor: SensorKind::Native,
+        };
+        let info = DriverInfo {
+            active_dpi: Some(800),
+            polling_rate_hz: Some(1000),
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: Some(false),
+            ..Default::default()
+        };
+        let caps = write_capabilities(&spec, &info);
+        assert_eq!(
+            caps.sensor_modes,
+            vec![
+                SensorMode::Standard,
+                SensorMode::Competitive,
+                SensorMode::Extreme
+            ]
+        );
+        assert_eq!(caps.sensor_mode_lock, None);
+        assert!(caps.can_turbo_20k);
+        assert_eq!(caps.turbo_20k_lock, None);
+
+        let plan = plan_write(&spec, &info, WriteParam::SensorMode(SensorMode::Extreme)).unwrap();
+        let f = plan.frames[0].as_slice();
+        assert_eq!(f[0], 0x08);
+        assert_eq!(f[1], checksum(&f[2..]));
+        assert_eq!(&f[2..9], &[0x72, 3, 0, 1, CMD_SET_SENSOR_MODEL, 1, 5]);
+        // Turbo20k(true) maps cleanly to cmd 31 code 5 (Extreme 20K), false -> code 0 (Standard).
+        let plan_20k_on = plan_write(&spec, &info, WriteParam::Turbo20k(true)).unwrap();
+        assert_eq!(plan_20k_on.frames[0].as_slice(), f);
+        let plan_20k_off = plan_write(&spec, &info, WriteParam::Turbo20k(false)).unwrap();
+        assert_eq!(
+            &plan_20k_off.frames[0].as_slice()[2..9],
+            &[0x72, 3, 0, 1, CMD_SET_SENSOR_MODEL, 1, 0]
+        );
+
+        // Unverified PID degrades cleanly to read-only with UnverifiedModel lock reason.
+        let unknown = DeviceSpec {
+            pid: 0x9999,
+            ..spec
+        };
+        let unv_caps = write_capabilities(&unknown, &info);
+        assert!(!unv_caps.writable);
+        assert!(unv_caps.sensor_modes.is_empty());
+        assert!(!unv_caps.can_turbo_20k);
+        assert_eq!(
+            unv_caps.sensor_mode_lock,
+            Some(PerfLockReason::UnverifiedModel)
+        );
+        assert_eq!(
+            unv_caps.turbo_20k_lock,
+            Some(PerfLockReason::UnverifiedModel)
+        );
+        assert!(plan_write(&unknown, &info, WriteParam::SensorMode(SensorMode::Extreme)).is_err());
+        assert!(plan_write(&unknown, &info, WriteParam::Turbo20k(true)).is_err());
     }
 }

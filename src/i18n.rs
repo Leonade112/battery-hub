@@ -114,6 +114,7 @@ pub struct Strings {
     pub param_lod: &'static str,
     pub param_sleep: &'static str,
     pub param_debounce: &'static str,
+    pub param_turbo_20k: &'static str,
     pub param_sensor: &'static str,
     pub param_firmware: &'static str,
     pub sensor_ms_on: &'static str,
@@ -122,6 +123,28 @@ pub struct Strings {
     pub sensor_angle_off: &'static str,
     pub sensor_ripple_on: &'static str,
     pub sensor_ripple_off: &'static str,
+
+    // Sensor performance modes & 20K Turbo labels / hints
+    pub perf_mode_lp: &'static str,
+    pub perf_mode_standard: &'static str,
+    pub perf_mode_high: &'static str,
+    pub perf_mode_corded: &'static str,
+    pub perf_mode_competitive: &'static str,
+    pub perf_mode_extreme: &'static str,
+    pub turbo_val_on: &'static str,
+    pub turbo_val_off: &'static str,
+    pub turbo_pill_on: &'static str,
+    pub turbo_pill_off: &'static str,
+    pub turbo_hint_20k: &'static str,
+    pub turbo_hint_linked: &'static str,
+    pub lock_corded_wired: &'static str,
+    pub lock_corded_high_poll: &'static str,
+    pub lock_corded_20k: &'static str,
+    pub lock_corded_poll_20k: &'static str,
+    pub lock_corded_multi: &'static str,
+    pub lock_unverified: &'static str,
+    pub lock_readonly_proto: &'static str,
+    pub lock_fw_unsupported: &'static str,
 
     // Flyout inline parameter editor (accordion pills & feedback)
     pub sensor_pill_ms: &'static str,
@@ -173,6 +196,11 @@ pub struct Strings {
     pub once_sleep_label: &'static str,
     pub once_debounce_label: &'static str,
     pub once_sensor_label: &'static str,
+    pub once_perf_label: &'static str,
+    pub once_turbo_label: &'static str,
+    pub once_raw_perf_label: &'static str,
+    pub cli_writable_tag: &'static str,
+    pub cli_readonly_tag: &'static str,
     pub once_angle_label: &'static str,
     pub once_ripple_label: &'static str,
     pub once_profile_fw_label: &'static str,
@@ -258,6 +286,7 @@ static ZH_STRINGS: Strings = Strings {
     param_lod: "LOD",
     param_sleep: "休眠",
     param_debounce: "去抖",
+    param_turbo_20k: "20K 模式",
     param_sensor: "传感器",
     param_firmware: "固件",
     sensor_ms_on: "MS开",
@@ -266,6 +295,27 @@ static ZH_STRINGS: Strings = Strings {
     sensor_angle_off: "直线关",
     sensor_ripple_on: "波纹开",
     sensor_ripple_off: "波纹关",
+
+    perf_mode_lp: "低功耗",
+    perf_mode_standard: "标准",
+    perf_mode_high: "高性能",
+    perf_mode_corded: "极致",
+    perf_mode_competitive: "竞技",
+    perf_mode_extreme: "狂暴 20K",
+    turbo_val_on: "开启 (20K)",
+    turbo_val_off: "关闭",
+    turbo_pill_on: "开启 (20K)",
+    turbo_pill_off: "关闭",
+    turbo_hint_20k: "锁定 20,000 FPS 会增加耗电",
+    turbo_hint_linked: "锁定 20K FPS 增加耗电 · 自动联动高性能/竞技",
+    lock_corded_wired: "有线连接下自动锁定极致 (Corded)",
+    lock_corded_high_poll: ">1000 Hz 下自动锁定极致 (Corded)",
+    lock_corded_20k: "开启 20K 下自动锁定极致 (Corded)",
+    lock_corded_poll_20k: ">1000 Hz 与 20K 自动锁定极致 (Corded)",
+    lock_corded_multi: "有线、>1000 Hz 或 20K 自动锁定极致模式",
+    lock_unverified: "当前子型号未验证写入，保持安全只读",
+    lock_readonly_proto: "当前固件/协议为安全只读模式",
+    lock_fw_unsupported: "当前固件未开放此项写入",
 
     sensor_pill_ms: "MotionSync",
     sensor_pill_angle: "直线修正",
@@ -280,8 +330,8 @@ static ZH_STRINGS: Strings = Strings {
     cli_usage_tray_diag: "  battery_hub --tray-diag       托盘诊断模式（打印 HICON、NIM_ADD、GetLastError 及 GUID/uID 模式）",
     cli_usage_probe: "  battery_hub --probe [--all]   扫描本机自定义 UsagePage (0xFF00~0xFFFF) 及目标鼠标 Vendor HID 通道",
     cli_usage_once: "  battery_hub --once [--raw]    单次采集白名单与 custom_devices.txt 鼠标（--raw 打印逐字节解析）",
-    cli_usage_set_dry_run: "  battery_hub --set-dry-run ... 仅打印准备写入的 Hex 报文（不真发），如 polling=2000 dpi=810 lod=1.0",
-    cli_usage_verify_write: "  battery_hub --verify-write k=v 真机执行单次写入并逐包打印 TX/RX ACK 与回读确认，如 stage=2",
+    cli_usage_set_dry_run: "  battery_hub --set-dry-run ... 仅打印准备写入的 Hex 报文（不真发），如 polling=2000 perf=high turbo=on",
+    cli_usage_verify_write: "  battery_hub --verify-write k=v 真机执行单次写入并逐包打印 TX/RX ACK 与回读确认，如 perf=competitive turbo=on",
     cli_usage_help: "  battery_hub --help            显示此帮助信息",
     cli_unknown_args: "未知参数",
     cli_bool_on: "开启",
@@ -313,6 +363,11 @@ static ZH_STRINGS: Strings = Strings {
     once_sleep_label: "    休眠时间 :",
     once_debounce_label: "    按键去抖 :",
     once_sensor_label: "    传感器项 :",
+    once_perf_label: "    性能模式 :",
+    once_turbo_label: "    20K 模式 :",
+    once_raw_perf_label: "    原始性能帧:",
+    cli_writable_tag: "可写",
+    cli_readonly_tag: "只读",
     once_angle_label: "直线修正",
     once_ripple_label: "波纹控制",
     once_profile_fw_label: "    配置/固件:",
@@ -397,6 +452,7 @@ static EN_STRINGS: Strings = Strings {
     param_lod: "LOD",
     param_sleep: "Auto Sleep",
     param_debounce: "Debounce",
+    param_turbo_20k: "20K Mode",
     param_sensor: "Sensor",
     param_firmware: "Firmware",
     sensor_ms_on: "MS On",
@@ -405,6 +461,27 @@ static EN_STRINGS: Strings = Strings {
     sensor_angle_off: "Angle Off",
     sensor_ripple_on: "Ripple On",
     sensor_ripple_off: "Ripple Off",
+
+    perf_mode_lp: "Low Power",
+    perf_mode_standard: "Standard",
+    perf_mode_high: "High-Speed",
+    perf_mode_corded: "Corded",
+    perf_mode_competitive: "Competitive",
+    perf_mode_extreme: "Extreme 20K",
+    turbo_val_on: "On (20K)",
+    turbo_val_off: "Off",
+    turbo_pill_on: "On (20K)",
+    turbo_pill_off: "Off",
+    turbo_hint_20k: "Locking 20,000 FPS increases battery drain",
+    turbo_hint_linked: "Locking 20K FPS uses more power · Links mode",
+    lock_corded_wired: "Locked to Corded in wired mode",
+    lock_corded_high_poll: "Locked to Corded above 1000 Hz",
+    lock_corded_20k: "Locked to Corded while 20K is on",
+    lock_corded_poll_20k: "Locked to Corded (>1000 Hz & 20K)",
+    lock_corded_multi: "Locked to Corded (wired, >1kHz, or 20K)",
+    lock_unverified: "Read-only: unverified sub-model guard",
+    lock_readonly_proto: "Read-only on this firmware / protocol",
+    lock_fw_unsupported: "Write not advertised by firmware",
 
     sensor_pill_ms: "MotionSync",
     sensor_pill_angle: "Angle Snap",
@@ -419,8 +496,8 @@ static EN_STRINGS: Strings = Strings {
     cli_usage_tray_diag: "  battery_hub --tray-diag       Tray & widget diagnostics (prints HICON, NIM_ADD, GetLastError, GUID/uID)",
     cli_usage_probe: "  battery_hub --probe [--all]   Scan custom UsagePage (0xFF00~0xFFFF) and target vendor HID interfaces",
     cli_usage_once: "  battery_hub --once [--raw]    One-shot poll of whitelisted & custom_devices.txt mice (--raw for hex decode)",
-    cli_usage_set_dry_run: "  battery_hub --set-dry-run ... Print planned write hex frames without sending (e.g. polling=2000 dpi=810)",
-    cli_usage_verify_write: "  battery_hub --verify-write k=v Execute one live write and trace TX/RX ACK + hardware readback",
+    cli_usage_set_dry_run: "  battery_hub --set-dry-run ... Print planned write hex frames without sending (e.g. polling=2000 perf=high turbo=on)",
+    cli_usage_verify_write: "  battery_hub --verify-write k=v Execute one live write and trace TX/RX ACK + hardware readback (e.g. perf=high turbo=on)",
     cli_usage_help: "  battery_hub --help            Show this help message",
     cli_unknown_args: "Unknown argument(s)",
     cli_bool_on: "On",
@@ -452,6 +529,11 @@ static EN_STRINGS: Strings = Strings {
     once_sleep_label: "    Auto Sleep :",
     once_debounce_label: "    Debounce   :",
     once_sensor_label: "    Sensor     :",
+    once_perf_label: "    Perf Mode  :",
+    once_turbo_label: "    20K Turbo  :",
+    once_raw_perf_label: "    Raw Perf   :",
+    cli_writable_tag: "writable",
+    cli_readonly_tag: "read-only",
     once_angle_label: "AngleSnap",
     once_ripple_label: "Ripple",
     once_profile_fw_label: "    Profile/FW :",
@@ -493,6 +575,50 @@ pub const fn strings(lang: Lang) -> &'static Strings {
     match lang {
         Lang::Zh => &ZH_STRINGS,
         Lang::En => &EN_STRINGS,
+    }
+}
+
+/// Static zero-heap display label for `SensorMode` (shared by Flyout grid, pills, and CLI).
+pub const fn sensor_mode_label(mode: crate::protocol::SensorMode, lang: Lang) -> &'static str {
+    let tr = strings(lang);
+    match mode {
+        crate::protocol::SensorMode::LowPower => tr.perf_mode_lp,
+        crate::protocol::SensorMode::Standard => tr.perf_mode_standard,
+        crate::protocol::SensorMode::HighSpeed => tr.perf_mode_high,
+        crate::protocol::SensorMode::Corded => tr.perf_mode_corded,
+        crate::protocol::SensorMode::Competitive => tr.perf_mode_competitive,
+        crate::protocol::SensorMode::Extreme => tr.perf_mode_extreme,
+    }
+}
+
+/// Static zero-heap display label for `PerfLockReason`.
+pub const fn perf_lock_hint(reason: crate::protocol::PerfLockReason, lang: Lang) -> &'static str {
+    let tr = strings(lang);
+    match reason {
+        crate::protocol::PerfLockReason::AutoCorded {
+            wired: true,
+            high_poll: false,
+            turbo_20k: false,
+        } => tr.lock_corded_wired,
+        crate::protocol::PerfLockReason::AutoCorded {
+            wired: false,
+            high_poll: true,
+            turbo_20k: false,
+        } => tr.lock_corded_high_poll,
+        crate::protocol::PerfLockReason::AutoCorded {
+            wired: false,
+            high_poll: false,
+            turbo_20k: true,
+        } => tr.lock_corded_20k,
+        crate::protocol::PerfLockReason::AutoCorded {
+            wired: false,
+            high_poll: true,
+            turbo_20k: true,
+        } => tr.lock_corded_poll_20k,
+        crate::protocol::PerfLockReason::AutoCorded { .. } => tr.lock_corded_multi,
+        crate::protocol::PerfLockReason::UnverifiedModel => tr.lock_unverified,
+        crate::protocol::PerfLockReason::ReadOnlyProtocol => tr.lock_readonly_proto,
+        crate::protocol::PerfLockReason::FirmwareUnsupported => tr.lock_fw_unsupported,
     }
 }
 
@@ -771,5 +897,76 @@ mod tests {
             (en.menu_display_mode, en.menu_mode_widget, en.menu_mode_tray),
             ("Display Mode", "Taskbar Widget", "Tray Icon Only")
         );
+    }
+
+    #[test]
+    fn bilingual_perf_mode_and_lock_strings_are_complete() {
+        use crate::protocol::{PerfLockReason, SensorMode};
+
+        let all_modes = [
+            SensorMode::LowPower,
+            SensorMode::Standard,
+            SensorMode::HighSpeed,
+            SensorMode::Corded,
+            SensorMode::Competitive,
+            SensorMode::Extreme,
+        ];
+        let all_locks = [
+            PerfLockReason::AutoCorded {
+                wired: true,
+                high_poll: false,
+                turbo_20k: false,
+            },
+            PerfLockReason::AutoCorded {
+                wired: false,
+                high_poll: true,
+                turbo_20k: false,
+            },
+            PerfLockReason::AutoCorded {
+                wired: false,
+                high_poll: false,
+                turbo_20k: true,
+            },
+            PerfLockReason::AutoCorded {
+                wired: false,
+                high_poll: true,
+                turbo_20k: true,
+            },
+            PerfLockReason::AutoCorded {
+                wired: true,
+                high_poll: true,
+                turbo_20k: true,
+            },
+            PerfLockReason::UnverifiedModel,
+            PerfLockReason::ReadOnlyProtocol,
+            PerfLockReason::FirmwareUnsupported,
+        ];
+
+        for lang in [Lang::Zh, Lang::En] {
+            let tr = strings(lang);
+            for s in [
+                tr.param_turbo_20k,
+                tr.turbo_val_on,
+                tr.turbo_val_off,
+                tr.turbo_pill_on,
+                tr.turbo_pill_off,
+                tr.turbo_hint_20k,
+                tr.turbo_hint_linked,
+                tr.once_perf_label,
+                tr.once_turbo_label,
+                tr.once_raw_perf_label,
+                tr.cli_writable_tag,
+                tr.cli_readonly_tag,
+            ] {
+                assert!(!s.trim().is_empty());
+            }
+            for mode in all_modes {
+                assert!(!sensor_mode_label(mode, lang).trim().is_empty());
+                assert!(!mode.cli_name().is_empty());
+            }
+            for reason in all_locks {
+                assert!(!perf_lock_hint(reason, lang).trim().is_empty());
+            }
+        }
     }
 }

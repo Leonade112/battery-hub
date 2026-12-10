@@ -30,8 +30,8 @@ use crate::battery_state::{
 use crate::hid::{HidCollection, enumerate_hid};
 use crate::i18n::Lang;
 use crate::protocol::{
-    BatteryInfo, DriverInfo, WriteParam, collection_matches, collection_priority, plan_write,
-    read_battery, read_driver_info, write_capabilities, write_param_with_trace,
+    BatteryInfo, DriverInfo, SensorMode, WriteParam, collection_matches, collection_priority,
+    plan_write, read_battery, read_driver_info, write_capabilities, write_param_with_trace,
 };
 use crate::registry::{
     Brand, ConnectionMode, CustomDevice, DeviceSpec, ProtocolKind, SensorKind,
@@ -351,6 +351,76 @@ fn print_mouse_report(
                 tr.once_ripple_label,
                 format_bool(info.ripple_control, lang)
             );
+            let caps = write_capabilities(spec, &info);
+            if let Some(mode) = info.sensor_mode {
+                let access = if caps.writable && !caps.sensor_modes.is_empty() {
+                    let opts: Vec<&str> = caps
+                        .sensor_modes
+                        .iter()
+                        .map(|m| i18n::sensor_mode_label(*m, lang))
+                        .collect();
+                    format!("{} [{}]", tr.cli_writable_tag, opts.join(" / "))
+                } else if let Some(lock) = caps.sensor_mode_lock {
+                    format!(
+                        "{}: {}",
+                        tr.cli_readonly_tag,
+                        i18n::perf_lock_hint(lock, lang)
+                    )
+                } else {
+                    tr.cli_readonly_tag.to_string()
+                };
+                outln!(
+                    "{} {} ({access})",
+                    tr.once_perf_label,
+                    i18n::sensor_mode_label(mode, lang)
+                );
+            }
+            if let Some(turbo) = info.turbo_20k {
+                let access = if caps.writable && caps.can_turbo_20k {
+                    tr.cli_writable_tag.to_string()
+                } else if let Some(lock) = caps.turbo_20k_lock {
+                    format!(
+                        "{}: {}",
+                        tr.cli_readonly_tag,
+                        i18n::perf_lock_hint(lock, lang)
+                    )
+                } else {
+                    tr.cli_readonly_tag.to_string()
+                };
+                outln!(
+                    "{} {} ({access})",
+                    tr.once_turbo_label,
+                    format_bool(Some(turbo), lang)
+                );
+            }
+            if verbose_raw && let Some(raw) = info.perf_raw {
+                let mut parts: Vec<String> = Vec::new();
+                if !raw.mode_slice().is_empty() {
+                    parts.push(format!(
+                        "{}=[{}]",
+                        raw.mode_tag,
+                        format_hex(raw.mode_slice())
+                    ));
+                }
+                if !raw.turbo_slice().is_empty() {
+                    parts.push(format!(
+                        "{}=[{}]",
+                        raw.turbo_tag,
+                        format_hex(raw.turbo_slice())
+                    ));
+                }
+                if !parts.is_empty() {
+                    outln!(
+                        "{} {} | writable_modes={:?} lock={:?} can_turbo={} linked={}",
+                        tr.once_raw_perf_label,
+                        parts.join(" | "),
+                        caps.sensor_modes,
+                        caps.sensor_mode_lock,
+                        caps.can_turbo_20k,
+                        caps.turbo_links_perf_mode
+                    );
+                }
+            }
             outln!("{} {profile} | {fw}", tr.once_profile_fw_label);
         }
         Err(err) => {
@@ -545,6 +615,18 @@ fn parse_bool_arg(raw: &str) -> Option<bool> {
     }
 }
 
+fn parse_sensor_mode_arg(raw: &str) -> Option<SensorMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lp" | "eco" | "low" | "lowpower" | "low_power" => Some(SensorMode::LowPower),
+        "std" | "standard" | "base" | "basic" | "normal" | "off" => Some(SensorMode::Standard),
+        "hp" | "high" | "highspeed" | "high_speed" | "hyper" => Some(SensorMode::HighSpeed),
+        "corded" => Some(SensorMode::Corded),
+        "comp" | "competitive" | "shard" | "athletics" => Some(SensorMode::Competitive),
+        "extreme" | "max" | "ultra" | "shardmax" | "20k" => Some(SensorMode::Extreme),
+        _ => None,
+    }
+}
+
 fn parse_dry_run_param(token: &str, default_stage: u8) -> Result<WriteParam, String> {
     let Some((k, v)) = token.split_once('=') else {
         return Err(format!("expected key=value, got `{token}`"));
@@ -603,8 +685,18 @@ fn parse_dry_run_param(token: &str, default_stage: u8) -> Result<WriteParam, Str
         "ripple" | "ripple_control" => parse_bool_arg(val)
             .map(WriteParam::RippleControl)
             .ok_or_else(|| format!("invalid bool `{val}`")),
+        "perf" | "mode" | "sensor_mode" | "performance" => parse_sensor_mode_arg(val)
+            .map(WriteParam::SensorMode)
+            .ok_or_else(|| {
+                format!(
+                    "invalid sensor mode `{val}` (use lp, standard, high, competitive, extreme)"
+                )
+            }),
+        "turbo" | "turbo20k" | "20k" => parse_bool_arg(val)
+            .map(WriteParam::Turbo20k)
+            .ok_or_else(|| format!("invalid bool `{val}` (use on|off)")),
         _ => Err(format!(
-            "unknown key `{key}` (supported: stage, dpi, polling, lod, sleep, debounce, ms, angle, ripple)"
+            "unknown key `{key}` (supported: stage, dpi, polling, lod, sleep, debounce, ms, angle, ripple, perf, turbo)"
         )),
     }
 }
@@ -763,12 +855,45 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         SensorKind::Wlmouse26k => 26_000,
         _ => 30_000,
     });
+    let default_polling = match (brand, protocol, wired) {
+        (Brand::Pulsar, ProtocolKind::Compx17, false) => 1000,
+        _ if max_hz >= 2000 => 2000,
+        _ => 1000,
+    };
+    let (sensor_mode, turbo_20k, atk_perf_marker_ok) = match (brand, protocol, sensor, wired) {
+        (Brand::Pulsar, ProtocolKind::Compx17, _, true) => {
+            (Some(SensorMode::Corded), Some(false), false)
+        }
+        (Brand::Pulsar, ProtocolKind::Compx17, _, false) => {
+            (Some(SensorMode::LowPower), Some(false), false)
+        }
+        (Brand::Scyrox, ProtocolKind::Compx17, SensorKind::Scyrox3955, _) => {
+            (Some(SensorMode::Standard), Some(false), false)
+        }
+        (Brand::Scyrox, ProtocolKind::Compx17, _, _) => (Some(SensorMode::Standard), None, false),
+        (Brand::Scyrox, ProtocolKind::Scyrox64, _, _) => {
+            (Some(SensorMode::Standard), Some(false), false)
+        }
+        (Brand::Atk, ProtocolKind::Compx17, _, _) => {
+            (Some(SensorMode::Standard), Some(false), true)
+        }
+        (Brand::Atk, ProtocolKind::Nordic54, _, _) => {
+            (Some(SensorMode::Standard), Some(false), false)
+        }
+        (Brand::Wlmouse, ProtocolKind::Wlmouse, _, _) => {
+            (Some(SensorMode::Standard), Some(false), false)
+        }
+        (Brand::Wlmouse, ProtocolKind::Wlmouse4k, _, _) => {
+            (Some(SensorMode::HighSpeed), None, false)
+        }
+        _ => (None, None, false),
+    };
     let info = DriverInfo {
         detected_model: Some(name),
         active_dpi: Some(800),
         active_dpi_stage: Some(2),
         dpi_stages: Some(stages),
-        polling_rate_hz: Some(if max_hz >= 2000 { 2000 } else { 1000 }),
+        polling_rate_hz: Some(default_polling),
         lod_mm: Some(if sensor == SensorKind::Wlmouse26k {
             1.0
         } else {
@@ -779,6 +904,9 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         motion_sync: Some(false),
         angle_snapping: Some(false),
         ripple_control: Some(false),
+        sensor_mode,
+        turbo_20k,
+        atk_perf_marker_ok,
         active_profile: Some(1),
         sensor_kind: Some(sensor),
         max_polling_rate_hz: Some(max_hz),
@@ -875,6 +1003,13 @@ fn run_set_dry_run(args: &[String], lang: Lang) -> ExitCode {
         caps.dpi_fine_step,
         caps.polling_rates,
         caps.lod_tenths_mm
+    );
+    outln!(
+        "  Perf   : modes={:?} (lock={:?}) | turbo_20k={} (links_perf={})",
+        caps.sensor_modes,
+        caps.sensor_mode_lock,
+        caps.can_turbo_20k,
+        caps.turbo_links_perf_mode
     );
 
     if kv_tokens.is_empty() {
@@ -1030,7 +1165,7 @@ fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
                 outln!("     Readback : matched={}", report.readback_matched);
                 if let Some(fresh) = report.readback_info {
                     outln!(
-                        "       DPI={:?} (stage {:?}) | Polling={:?} Hz | LOD={:?} mm | Sleep={:?}s | Debounce={:?}ms | MS={:?} Angle={:?} Ripple={:?}",
+                        "       DPI={:?} (stage {:?}) | Polling={:?} Hz | LOD={:?} mm | Sleep={:?}s | Debounce={:?}ms | MS={:?} Angle={:?} Ripple={:?} | Perf={:?} 20K={:?}",
                         fresh.active_dpi,
                         fresh.active_dpi_stage,
                         fresh.polling_rate_hz,
@@ -1039,7 +1174,9 @@ fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
                         fresh.debounce_ms,
                         fresh.motion_sync,
                         fresh.angle_snapping,
-                        fresh.ripple_control
+                        fresh.ripple_control,
+                        fresh.sensor_mode,
+                        fresh.turbo_20k
                     );
                     info = fresh;
                 }
@@ -1117,4 +1254,143 @@ fn main() -> ExitCode {
     outln!();
     print_usage(lang);
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::SensorMode;
+
+    #[test]
+    fn parses_dry_run_perf_and_turbo_params_and_plans_across_four_protocols() {
+        assert_eq!(
+            parse_dry_run_param("perf=lp", 2).unwrap(),
+            WriteParam::SensorMode(SensorMode::LowPower)
+        );
+        assert_eq!(
+            parse_dry_run_param("mode=standard", 2).unwrap(),
+            WriteParam::SensorMode(SensorMode::Standard)
+        );
+        assert_eq!(
+            parse_dry_run_param("sensor_mode=high", 2).unwrap(),
+            WriteParam::SensorMode(SensorMode::HighSpeed)
+        );
+        assert_eq!(
+            parse_dry_run_param("performance=competitive", 2).unwrap(),
+            WriteParam::SensorMode(SensorMode::Competitive)
+        );
+        assert_eq!(
+            parse_dry_run_param("perf=20k", 2).unwrap(),
+            WriteParam::SensorMode(SensorMode::Extreme)
+        );
+        assert_eq!(
+            parse_dry_run_param("turbo=on", 2).unwrap(),
+            WriteParam::Turbo20k(true)
+        );
+        assert_eq!(
+            parse_dry_run_param("20k=off", 2).unwrap(),
+            WriteParam::Turbo20k(false)
+        );
+        assert!(parse_dry_run_param("perf=bogus", 2).is_err());
+        assert!(parse_dry_run_param("turbo=maybe", 2).is_err());
+
+        // 1. Pulsar 3955 wireless @ 1000 Hz -> both perf and turbo plan valid 17B frames
+        let (spec_p, info_p) = synthetic_dry_run_profile(Some("3955"), false);
+        assert!(
+            plan_write(
+                &spec_p,
+                &info_p,
+                WriteParam::SensorMode(SensorMode::LowPower)
+            )
+            .is_ok()
+        );
+        assert!(plan_write(&spec_p, &info_p, WriteParam::Turbo20k(true)).is_ok());
+
+        // Pulsar 3955 wireless @ 1000 Hz + 20K ON -> perf locked to Corded, turbo=off still plans cleanly
+        let mut info_p_20k = info_p.clone();
+        info_p_20k.turbo_20k = Some(true);
+        info_p_20k.sensor_mode = Some(SensorMode::Corded);
+        assert!(
+            plan_write(
+                &spec_p,
+                &info_p_20k,
+                WriteParam::SensorMode(SensorMode::LowPower)
+            )
+            .is_err()
+        );
+        assert!(plan_write(&spec_p, &info_p_20k, WriteParam::Turbo20k(false)).is_ok());
+
+        // Pulsar 3955 wireless @ 2000 Hz + 20K OFF -> perf locked to Corded
+        let mut info_p_2k = info_p;
+        info_p_2k.polling_rate_hz = Some(2000);
+        info_p_2k.sensor_mode = Some(SensorMode::Corded);
+        assert!(
+            plan_write(
+                &spec_p,
+                &info_p_2k,
+                WriteParam::SensorMode(SensorMode::HighSpeed)
+            )
+            .is_err()
+        );
+
+        // Pulsar 3955 wired -> perf rejected (AutoCorded), turbo still plans cleanly
+        let (spec_pw, info_pw) = synthetic_dry_run_profile(Some("3955"), true);
+        assert!(
+            plan_write(
+                &spec_pw,
+                &info_pw,
+                WriteParam::SensorMode(SensorMode::LowPower)
+            )
+            .is_err()
+        );
+        assert!(plan_write(&spec_pw, &info_pw, WriteParam::Turbo20k(true)).is_ok());
+
+        // 2. Scyrox64 -> perf (0x12) & turbo (0x27 len=0) plan valid 64B frames
+        let (spec_s64, info_s64) = synthetic_dry_run_profile(Some("scyrox64"), false);
+        assert!(
+            plan_write(
+                &spec_s64,
+                &info_s64,
+                WriteParam::SensorMode(SensorMode::Competitive)
+            )
+            .is_ok()
+        );
+        assert!(plan_write(&spec_s64, &info_s64, WriteParam::Turbo20k(true)).is_ok());
+
+        // 3. Nordic54 -> perf=extreme & turbo=on both plan cmd 31 code 5; turbo=off plans code 0
+        let (spec_n54, info_n54) = synthetic_dry_run_profile(Some("nordic54"), false);
+        assert!(
+            plan_write(
+                &spec_n54,
+                &info_n54,
+                WriteParam::SensorMode(SensorMode::Extreme)
+            )
+            .is_ok()
+        );
+        assert!(plan_write(&spec_n54, &info_n54, WriteParam::Turbo20k(true)).is_ok());
+        assert!(plan_write(&spec_n54, &info_n54, WriteParam::Turbo20k(false)).is_ok());
+
+        // ATK CompX F1 Ultimate 2.0 `(1,8)` -> turbo=on plans 0x00B5 6B mode 2
+        let (spec_atk, info_atk) = synthetic_dry_run_profile(Some("atk"), false);
+        assert!(plan_write(&spec_atk, &info_atk, WriteParam::Turbo20k(true)).is_ok());
+        // Unverified ATK `(1,59)` -> strictly read-only, rejects turbo=on
+        let (spec_atk_unv, info_atk_unv) = synthetic_dry_run_profile(Some("atk3955"), false);
+        assert!(plan_write(&spec_atk_unv, &info_atk_unv, WriteParam::Turbo20k(true)).is_err());
+
+        // 4. WLmouse V2 -> turbo=on from Standard produces 2-frame linked sequence
+        let (spec_wl, info_wl) = synthetic_dry_run_profile(Some("wlmouse_v2"), false);
+        let wl_plan = plan_write(&spec_wl, &info_wl, WriteParam::Turbo20k(true)).unwrap();
+        assert_eq!(wl_plan.frames.len(), 2);
+
+        // 5. WLmouse Gen.1 4K -> strictly read-only, rejects perf writes
+        let (spec_4k, info_4k) = synthetic_dry_run_profile(Some("wlmouse4k"), false);
+        assert!(
+            plan_write(
+                &spec_4k,
+                &info_4k,
+                WriteParam::SensorMode(SensorMode::HighSpeed)
+            )
+            .is_err()
+        );
+    }
 }

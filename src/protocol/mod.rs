@@ -81,6 +81,96 @@ impl BatteryInfo {
     }
 }
 
+/// Sensor performance / run mode reported by hardware across supported protocol families.
+/// Each device advertises only the exact discrete subset it physically supports in `WriteCaps::sensor_modes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorMode {
+    /// Low-power / eco mode (e.g. Pulsar `LP` @ `0x00B9 = 0`).
+    LowPower,
+    /// Standard / baseline mode (ATK Basic `0`, Scyrox Standard `0`, WLmouse Standard `0`).
+    Standard,
+    /// High-speed / high-performance mode (Pulsar `HP` @ `0x00B9 = 1`, WLmouse High-Speed `0x0B = 1`).
+    HighSpeed,
+    /// Automatic corded / high-polling sensor mode (Pulsar wired or >1000 Hz, hardware read-only).
+    Corded,
+    /// Competitive / esports mode (Scyrox Competitive `1`, ATK Shard/Athletics `1`/`4`).
+    Competitive,
+    /// Extreme / 20,000 FPS integrated sensor tier (ATK Shard MAX `2` / Athletics MAX `5`).
+    Extreme,
+}
+
+impl SensorMode {
+    /// Canonical CLI token used by `--set-dry-run` / `--verify-write` / `--once`.
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::LowPower => "lp",
+            Self::Standard => "standard",
+            Self::HighSpeed => "high",
+            Self::Corded => "corded",
+            Self::Competitive => "competitive",
+            Self::Extreme => "extreme",
+        }
+    }
+}
+
+/// Reason a readable `sensor_mode` or `turbo_20k` capability is locked read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerfLockReason {
+    /// Pulsar automatically forces `Corded` (full-speed) mode while wired, wireless >1000 Hz,
+    /// or 20,000 FPS Turbo Mode is enabled.
+    AutoCorded {
+        wired: bool,
+        high_poll: bool,
+        turbo_20k: bool,
+    },
+    /// Sub-model has not been individually write-verified (safe read-only probe).
+    UnverifiedModel,
+    /// Protocol family is strictly read-only in this release (e.g. WLmouse Gen.1 4K).
+    ReadOnlyProtocol,
+    /// Firmware did not advertise write support during live capability probing.
+    FirmwareUnsupported,
+}
+
+/// Fixed-size zero-heap raw byte diagnostic snapshot of performance mode & 20K Turbo registers
+/// captured during `read_driver_info()` for `--once --raw`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfRawDiag {
+    pub mode_tag: &'static str,
+    pub mode_bytes: [u8; 8],
+    pub mode_len: u8,
+    pub turbo_tag: &'static str,
+    pub turbo_bytes: [u8; 8],
+    pub turbo_len: u8,
+}
+
+impl PerfRawDiag {
+    pub fn set_mode(&mut self, tag: &'static str, bytes: &[u8]) {
+        self.mode_tag = tag;
+        let len = bytes.len().min(self.mode_bytes.len());
+        self.mode_bytes[..len].copy_from_slice(&bytes[..len]);
+        self.mode_len = len as u8;
+    }
+
+    pub fn set_turbo(&mut self, tag: &'static str, bytes: &[u8]) {
+        self.turbo_tag = tag;
+        let len = bytes.len().min(self.turbo_bytes.len());
+        self.turbo_bytes[..len].copy_from_slice(&bytes[..len]);
+        self.turbo_len = len as u8;
+    }
+
+    pub fn mode_slice(&self) -> &[u8] {
+        &self.mode_bytes[..usize::from(self.mode_len)]
+    }
+
+    pub fn turbo_slice(&self) -> &[u8] {
+        &self.turbo_bytes[..usize::from(self.turbo_len)]
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.mode_len == 0 && self.turbo_len == 0
+    }
+}
+
 /// Full driver configuration parameters returned by `read_driver_info()`.
 /// Any field unsupported by a model/firmware is `None`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,6 +197,16 @@ pub struct DriverInfo {
     pub angle_snapping: Option<bool>,
     /// Ripple Control enabled flag.
     pub ripple_control: Option<bool>,
+    /// Sensor performance / run mode (`LP` / `Standard` / `HighSpeed` / `Corded` / `Competitive` / `Extreme`).
+    pub sensor_mode: Option<SensorMode>,
+    /// Independent 20,000 FPS Turbo scan-rate mode (`None` when unsupported or integrated into `sensor_mode`).
+    pub turbo_20k: Option<bool>,
+    /// Raw register byte snapshot for performance mode & 20K Turbo (`--once --raw` diagnostics).
+    pub perf_raw: Option<PerfRawDiag>,
+    /// Raw Pulsar `0x00B9` LP/HP byte preserved when wired/>1kHz auto-locks `sensor_mode` to `Corded`.
+    pub pulsar_sensor_mode_raw: Option<u8>,
+    /// True when ATK CompX `0x00B5` matched the verified `[0x06, 0x4F]` marker on live readback.
+    pub atk_perf_marker_ok: bool,
     /// Active onboard profile index (1-based).
     pub active_profile: Option<u8>,
     /// Mouse firmware version string (e.g. `v3.05`).
@@ -152,6 +252,10 @@ pub enum WriteParam {
     AngleSnapping(bool),
     /// Toggle Ripple Control.
     RippleControl(bool),
+    /// Set sensor performance / run mode.
+    SensorMode(SensorMode),
+    /// Toggle independent 20,000 FPS Turbo scan-rate mode.
+    Turbo20k(bool),
 }
 
 /// Hardware-verified writable capabilities for a connected mouse.
@@ -179,6 +283,16 @@ pub struct WriteCaps {
     pub can_motion_sync: bool,
     pub can_angle_snapping: bool,
     pub can_ripple_control: bool,
+    /// Discrete sensor performance modes writable on this exact device (empty = unsupported or read-only).
+    pub sensor_modes: Vec<SensorMode>,
+    /// Explicit read-only lock reason when `DriverInfo::sensor_mode` is `Some` but not writable.
+    pub sensor_mode_lock: Option<PerfLockReason>,
+    /// True when `DriverInfo::turbo_20k` is verified writable on this device/firmware.
+    pub can_turbo_20k: bool,
+    /// Explicit read-only lock reason when `DriverInfo::turbo_20k` is `Some` but not writable.
+    pub turbo_20k_lock: Option<PerfLockReason>,
+    /// True when enabling 20K Turbo auto-enables a prerequisite performance mode (WLmouse High-Speed, Scyrox CompX Competitive).
+    pub turbo_links_perf_mode: bool,
 }
 
 /// One planned write transaction (exact wire frames ready for `--set-dry-run` inspection or send).
@@ -359,7 +473,10 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         ProtocolKind::Scyrox64 => scyrox64::write_capabilities(spec, info),
         ProtocolKind::Nordic54 => nordic54::write_capabilities(spec, info),
         ProtocolKind::Wlmouse => wlmouse::write_capabilities(spec, info),
-        ProtocolKind::Wlmouse4k => WriteCaps::default(),
+        ProtocolKind::Wlmouse4k => WriteCaps {
+            sensor_mode_lock: info.sensor_mode.map(|_| PerfLockReason::ReadOnlyProtocol),
+            ..WriteCaps::default()
+        },
     }
 }
 

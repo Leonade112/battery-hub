@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use crate::hid::{HidCollection, HidHandle, enumerate_hid};
 use crate::protocol::{
-    BatteryInfo, DriverInfo, PlannedWrite, ProtocolError, RawFrame, WriteCaps, WriteParam,
-    WriteTraceReport, WriteTraceStep, collection_matches,
+    BatteryInfo, DriverInfo, PerfLockReason, PerfRawDiag, PlannedWrite, ProtocolError, RawFrame,
+    SensorMode, WriteCaps, WriteParam, WriteTraceReport, WriteTraceStep, collection_matches,
 };
 use crate::registry::{Brand, ConnectionMode, DeviceSpec, SensorKind, refine_compx_identity};
 
@@ -44,6 +44,7 @@ const CMD_DONGLE_FW: u8 = 0x1D;
 const FLASH_SYSTEM: u16 = 0x0000; // 6B: polling rate, dpi count, active dpi stage
 const FLASH_REPORT_RATE: u16 = 0x0000; // 2B sealed
 const FLASH_CURRENT_DPI: u16 = 0x0004; // 2B sealed (0-based active DPI stage index)
+const FLASH_SCYROX_20K: u16 = 0x0008; // 2B sealed: Scyrox CompX 3955 (V8s) 20K FPS toggle
 const FLASH_LOD: u16 = 0x000A; // 2B sealed: lift-off distance code + seal
 const FLASH_DPI_LEGACY: u16 = 0x000C; // 4B per stage
 const FLASH_DPI_3955: u16 = 0x1B00; // 6B per stage (XS-2 / PAW3955 / PAW3955Master)
@@ -53,7 +54,12 @@ const FLASH_MOTION_SYNC: u16 = 0x00AB; // 2B sealed (0/1)
 const FLASH_SLEEP: u16 = 0x00AD; // 2B sealed (10s units)
 const FLASH_ANGLE_SNAP: u16 = 0x00AF; // 2B sealed (0/1)
 const FLASH_RIPPLE: u16 = 0x00B1; // 2B sealed (0/1)
+const FLASH_PERF_STATE: u16 = 0x00B5; // 2B sealed (Pulsar 20K Turbo / Scyrox Competitive) or 6B row (ATK)
 const FLASH_SLEEP_ALT: u16 = 0x00B7; // 2B sealed: Pulsar Performance/Sleep mirror (10s units)
+const FLASH_SENSOR_MODE: u16 = 0x00B9; // 2B sealed: Pulsar SensorMode (0=LP, 1=HP; wired/>1kHz auto-Corded)
+
+/// Verified ATK CompX `0x00B5` row marker at bytes `[2..4]` (`0x06 + 0x4F == 0x55`).
+const ATK_PERF_MARKER: [u8; 2] = [0x06, 0x4F];
 
 /// Computes the CompX `0x55` complement checksum over `bytes[0..16]`.
 pub fn checksum(bytes_0_to_15: &[u8]) -> u8 {
@@ -624,6 +630,128 @@ pub fn debounce_limits(brand: Brand, sensor: SensorKind) -> (Vec<u8>, u8) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtkPerfWriteTier {
+    /// Verified 3-tier `0x00B5` 6B row (`0=Basic, 1=Shard, 2=Shard MAX 20K`) — ATK F1 Ultimate 2.0 `(1, 8)`.
+    ThreeTier,
+    /// Verified 2-tier `0x00B5` 6B row (`0=Basic, 1=Competitive`) — ATK A9 Plus NK `(2, 83)` / R1 Pro Max `(2, 27)`.
+    TwoTier,
+    /// Unverified ATK CompX sub-model: safe read-only probe only.
+    ReadOnly,
+}
+
+fn atk_perf_write_tier(cid_mid: Option<(u8, u8)>, marker_ok: bool) -> AtkPerfWriteTier {
+    match cid_mid {
+        Some((1, 8)) if marker_ok => AtkPerfWriteTier::ThreeTier,
+        Some((2, 83)) | Some((2, 27)) => AtkPerfWriteTier::TwoTier,
+        _ => AtkPerfWriteTier::ReadOnly,
+    }
+}
+
+/// Decodes an ATK CompX 6-byte `0x00B5` sensor-performance row into `(SensorMode, marker_ok)`.
+/// Verified against OpenMouse `atkDecodeSensorMode` (ATK F1 Ultimate 2.0 live capture) and `readPerformanceMode`.
+pub fn decode_atk_perf_row(row: &[u8]) -> Option<(SensorMode, bool)> {
+    if row.len() < 6 {
+        return None;
+    }
+    let marker_ok = row[2] == ATK_PERF_MARKER[0] && row[3] == ATK_PERF_MARKER[1];
+    let val = unpack_sealed_byte(&row[4..6])?;
+    let mode = match val {
+        0 => SensorMode::Standard,
+        1 => SensorMode::Competitive,
+        2 if marker_ok => SensorMode::Extreme,
+        _ => return None,
+    };
+    Some((mode, marker_ok))
+}
+
+/// Encodes an ATK CompX 6-byte `0x00B5` sensor-performance row.
+/// - For `F1 Ultimate 2.0 (1, 8)`: matches ATK HUB capture `[0x00, 0x55, 0x06, 0x4F, mode, 0x55 - mode]`.
+/// - For 2-tier models `(2, 83)` / `(2, 27)`: preserves `existing_row[0..4]` when supplied.
+pub fn encode_atk_perf_row(
+    mode: SensorMode,
+    existing_row: Option<&[u8]>,
+    three_tier: bool,
+) -> Option<[u8; 6]> {
+    let code = match (mode, three_tier) {
+        (SensorMode::Standard, _) => 0u8,
+        (SensorMode::Competitive, _) => 1u8,
+        (SensorMode::Extreme, true) => 2u8,
+        _ => return None,
+    };
+    let pair = pack_sealed_byte(code);
+    if three_tier {
+        Some([
+            0x00,
+            CHECKSUM_TARGET,
+            ATK_PERF_MARKER[0],
+            ATK_PERF_MARKER[1],
+            pair[0],
+            pair[1],
+        ])
+    } else {
+        let mut out = [
+            0x00,
+            CHECKSUM_TARGET,
+            ATK_PERF_MARKER[0],
+            ATK_PERF_MARKER[1],
+            pair[0],
+            pair[1],
+        ];
+        if let Some(prev) = existing_row
+            && prev.len() >= 4
+        {
+            out[..4].copy_from_slice(&prev[..4]);
+        }
+        Some(out)
+    }
+}
+
+/// Computes the exact hardware lock reason when Pulsar automatically forces `Corded` (full-speed)
+/// sensor run mode: wired USB, wireless polling rate > 1000 Hz, or 20,000 FPS Turbo Mode enabled.
+pub fn pulsar_corded_lock_reason(spec: &DeviceSpec, info: &DriverInfo) -> Option<PerfLockReason> {
+    if spec.brand != Brand::Pulsar {
+        return None;
+    }
+    let wired = spec.connection == ConnectionMode::Wired;
+    let high_poll = info.polling_rate_hz.is_some_and(|hz| hz > 1000);
+    let turbo_20k = info.turbo_20k == Some(true);
+    if wired || high_poll || turbo_20k {
+        Some(PerfLockReason::AutoCorded {
+            wired,
+            high_poll,
+            turbo_20k,
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when Pulsar hardware automatically forces `Corded` (full-speed) sensor mode
+/// (wired USB, wireless polling rate > 1000 Hz, or 20,000 FPS Turbo Mode enabled).
+pub fn is_pulsar_corded_locked(spec: &DeviceSpec, info: &DriverInfo) -> bool {
+    pulsar_corded_lock_reason(spec, info).is_some()
+}
+
+/// Resolves effective Pulsar sensor mode from flash `0x00B9` (`0=LP, 1=HP`), overriding to
+/// `SensorMode::Corded` whenever wired, >1000 Hz, or 20K Turbo Mode is active.
+pub fn resolve_pulsar_sensor_mode(
+    spec: &DeviceSpec,
+    info: &DriverInfo,
+    raw_b9: u8,
+) -> Option<SensorMode> {
+    if raw_b9 > 1 {
+        return None;
+    }
+    Some(if is_pulsar_corded_locked(spec, info) {
+        SensorMode::Corded
+    } else if raw_b9 == 1 {
+        SensorMode::HighSpeed
+    } else {
+        SensorMode::LowPower
+    })
+}
+
 /// Computes hardware-verified writable capabilities for a CompX17 device.
 pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     let sensor = info.sensor_kind.unwrap_or(spec.default_sensor);
@@ -651,6 +779,61 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         Brand::Wlmouse => false,
     };
 
+    let (sensor_modes, sensor_mode_lock, can_turbo_20k, turbo_20k_lock, turbo_links_perf_mode) =
+        match spec.brand {
+            Brand::Pulsar => {
+                let (modes, lock) = if info.sensor_mode.is_none() {
+                    (Vec::new(), None)
+                } else if let Some(reason) = pulsar_corded_lock_reason(spec, info) {
+                    (Vec::new(), Some(reason))
+                } else {
+                    (vec![SensorMode::LowPower, SensorMode::HighSpeed], None)
+                };
+                (modes, lock, info.turbo_20k.is_some(), None, false)
+            }
+            Brand::Scyrox => {
+                let modes = if info.sensor_mode.is_some() {
+                    vec![SensorMode::Standard, SensorMode::Competitive]
+                } else {
+                    Vec::new()
+                };
+                let can_20k = sensor == SensorKind::Scyrox3955
+                    && info.turbo_20k.is_some()
+                    && info.sensor_mode.is_some();
+                (modes, None, can_20k, None, can_20k)
+            }
+            Brand::Atk => {
+                let tier = atk_perf_write_tier(info.cid_mid, info.atk_perf_marker_ok);
+                let (modes, lock) = if info.sensor_mode.is_none() {
+                    (Vec::new(), None)
+                } else {
+                    match tier {
+                        AtkPerfWriteTier::ThreeTier => (
+                            vec![
+                                SensorMode::Standard,
+                                SensorMode::Competitive,
+                                SensorMode::Extreme,
+                            ],
+                            None,
+                        ),
+                        AtkPerfWriteTier::TwoTier => {
+                            (vec![SensorMode::Standard, SensorMode::Competitive], None)
+                        }
+                        AtkPerfWriteTier::ReadOnly => {
+                            (Vec::new(), Some(PerfLockReason::UnverifiedModel))
+                        }
+                    }
+                };
+                let (can_20k, lock_20k) = match (info.turbo_20k.is_some(), tier) {
+                    (true, AtkPerfWriteTier::ThreeTier) => (true, None),
+                    (true, _) => (false, Some(PerfLockReason::UnverifiedModel)),
+                    (false, _) => (false, None),
+                };
+                (modes, lock, can_20k, lock_20k, false)
+            }
+            Brand::Wlmouse => (Vec::new(), None, false, None, false),
+        };
+
     WriteCaps {
         writable: true,
         can_edit_dpi: true,
@@ -666,6 +849,11 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_motion_sync: info.motion_sync.is_some(),
         can_angle_snapping: info.angle_snapping.is_some() && angle_register_verified,
         can_ripple_control: info.ripple_control.is_some(),
+        sensor_modes,
+        sensor_mode_lock,
+        can_turbo_20k,
+        turbo_20k_lock,
+        turbo_links_perf_mode,
     }
 }
 
@@ -811,6 +999,137 @@ pub fn plan_write(
                 needs_reconnect_delay: false,
             })
         }
+        WriteParam::SensorMode(mode) => {
+            if !caps.sensor_modes.contains(&mode) {
+                return Err(match caps.sensor_mode_lock {
+                    Some(PerfLockReason::AutoCorded { .. }) => ProtocolError::Unsupported(
+                        "Pulsar sensor mode is auto-locked to Corded while wired, >1000 Hz, or 20K Turbo is on",
+                    ),
+                    Some(PerfLockReason::UnverifiedModel) => ProtocolError::Unsupported(
+                        "ATK sub-model sensor mode is read-only (unverified CID/MID)",
+                    ),
+                    _ => ProtocolError::InvalidParam("unsupported sensor mode for this device"),
+                });
+            }
+            match spec.brand {
+                Brand::Pulsar => {
+                    let val = match mode {
+                        SensorMode::LowPower => 0u8,
+                        SensorMode::HighSpeed => 1u8,
+                        _ => {
+                            return Err(ProtocolError::InvalidParam(
+                                "Pulsar supports only LP/HP at 0x00B9",
+                            ));
+                        }
+                    };
+                    let frame = build_write_sealed_byte(FLASH_SENSOR_MODE, val);
+                    Ok(PlannedWrite {
+                        summary: format!(
+                            "Pulsar SensorMode = {} (code {val}) @ 0x00B9",
+                            mode.cli_name()
+                        ),
+                        frames: vec![RawFrame::from_slice(&frame)],
+                        needs_reconnect_delay: false,
+                    })
+                }
+                Brand::Scyrox => {
+                    let val = u8::from(mode == SensorMode::Competitive);
+                    let mut frames = Vec::with_capacity(2);
+                    let disabling_linked_20k = val == 0 && info.turbo_20k == Some(true);
+                    if disabling_linked_20k {
+                        let f_20k = build_write_sealed_byte(FLASH_SCYROX_20K, 0);
+                        frames.push(RawFrame::from_slice(&f_20k));
+                    }
+                    let f_perf = build_write_sealed_byte(FLASH_PERF_STATE, val);
+                    frames.push(RawFrame::from_slice(&f_perf));
+                    let summary = if disabling_linked_20k {
+                        format!(
+                            "Scyrox SensorMode = {} (0x0008=0 + 0x00B5=0)",
+                            mode.cli_name()
+                        )
+                    } else {
+                        format!("Scyrox SensorMode = {} ({val}) @ 0x00B5", mode.cli_name())
+                    };
+                    Ok(PlannedWrite {
+                        summary,
+                        frames,
+                        needs_reconnect_delay: false,
+                    })
+                }
+                Brand::Atk => {
+                    let three_tier = atk_perf_write_tier(info.cid_mid, info.atk_perf_marker_ok)
+                        == AtkPerfWriteTier::ThreeTier;
+                    let row = encode_atk_perf_row(mode, None, three_tier)
+                        .ok_or(ProtocolError::InvalidParam("unsupported ATK sensor mode"))?;
+                    let frame = build_frame(CMD_WRITE_FLASH, FLASH_PERF_STATE, 6, &row);
+                    Ok(PlannedWrite {
+                        summary: format!(
+                            "ATK SensorMode = {} (code {}) @ 0x00B5 (6B)",
+                            mode.cli_name(),
+                            row[4]
+                        ),
+                        frames: vec![RawFrame::from_slice(&frame)],
+                        needs_reconnect_delay: false,
+                    })
+                }
+                Brand::Wlmouse => Err(ProtocolError::Unsupported("not a CompX17 device")),
+            }
+        }
+        WriteParam::Turbo20k(enabled) => {
+            if !caps.can_turbo_20k {
+                return Err(ProtocolError::Unsupported(
+                    "20K Turbo mode is not supported on this device",
+                ));
+            }
+            let val = u8::from(enabled);
+            match spec.brand {
+                Brand::Pulsar => {
+                    let frame = build_write_sealed_byte(FLASH_PERF_STATE, val);
+                    Ok(PlannedWrite {
+                        summary: format!("Pulsar 20K Turbo = {enabled} ({val}) @ 0x00B5"),
+                        frames: vec![RawFrame::from_slice(&frame)],
+                        needs_reconnect_delay: false,
+                    })
+                }
+                Brand::Scyrox => {
+                    let mut frames = Vec::with_capacity(2);
+                    let enable_comp = enabled && info.sensor_mode != Some(SensorMode::Competitive);
+                    if enable_comp {
+                        let f_comp = build_write_sealed_byte(FLASH_PERF_STATE, 1);
+                        frames.push(RawFrame::from_slice(&f_comp));
+                    }
+                    let f_20k = build_write_sealed_byte(FLASH_SCYROX_20K, val);
+                    frames.push(RawFrame::from_slice(&f_20k));
+                    let summary = if enable_comp {
+                        "Scyrox 20K Turbo = true (auto-enable Competitive @ 0x00B5 + 0x0008)"
+                            .to_string()
+                    } else {
+                        format!("Scyrox 20K Turbo = {enabled} ({val}) @ 0x0008")
+                    };
+                    Ok(PlannedWrite {
+                        summary,
+                        frames,
+                        needs_reconnect_delay: false,
+                    })
+                }
+                Brand::Atk => {
+                    let target_mode = if enabled {
+                        SensorMode::Extreme
+                    } else {
+                        SensorMode::Standard
+                    };
+                    let row = encode_atk_perf_row(target_mode, None, true)
+                        .ok_or(ProtocolError::InvalidParam("unsupported ATK 20K mode"))?;
+                    let frame = build_frame(CMD_WRITE_FLASH, FLASH_PERF_STATE, 6, &row);
+                    Ok(PlannedWrite {
+                        summary: format!("ATK 20K Turbo = {enabled} (mode {} @ 0x00B5 6B)", row[4]),
+                        frames: vec![RawFrame::from_slice(&frame)],
+                        needs_reconnect_delay: false,
+                    })
+                }
+                Brand::Wlmouse => Err(ProtocolError::Unsupported("not a CompX17 device")),
+            }
+        }
     }
 }
 
@@ -918,6 +1237,8 @@ pub fn driver_info_matches_param(info: &DriverInfo, spec: &DeviceSpec, param: Wr
         WriteParam::MotionSync(en) => info.motion_sync == Some(en),
         WriteParam::AngleSnapping(en) => info.angle_snapping == Some(en),
         WriteParam::RippleControl(en) => info.ripple_control == Some(en),
+        WriteParam::SensorMode(mode) => info.sensor_mode == Some(mode),
+        WriteParam::Turbo20k(en) => info.turbo_20k == Some(en),
     }
 }
 
@@ -1080,6 +1401,20 @@ pub fn write_param_with_trace(
             let step = send_write_frame_traced(&dev, &frame);
             if !step.ack_matched {
                 ack_error = Some("ACK timeout on ATK 0x00A9 row write".to_string());
+            }
+            steps.push(step);
+        } else if spec.brand == Brand::Atk
+            && let WriteParam::SensorMode(mode) = param
+            && atk_perf_write_tier(info.cid_mid, info.atk_perf_marker_ok)
+                == AtkPerfWriteTier::TwoTier
+            && let Some(live_row) = read_flash(&dev, FLASH_PERF_STATE, 6)
+            && let Some(patched) = encode_atk_perf_row(mode, Some(&live_row), false)
+        {
+            // Preserve live bytes `[0..4]` on 2-tier ATK CompX models (`A9 Plus NK` / `R1 Pro Max`).
+            let frame = build_frame(CMD_WRITE_FLASH, FLASH_PERF_STATE, 6, &patched);
+            let step = send_write_frame_traced(&dev, &frame);
+            if !step.ack_matched {
+                ack_error = Some("ACK timeout on ATK 0x00B5 6B write".to_string());
             }
             steps.push(step);
         } else {
@@ -1322,6 +1657,70 @@ pub fn read_driver_info(
         sleep_primary.or(sleep_alt)
     };
     info.sleep_secs = sleep_units.map(|u| u16::from(u) * 10);
+
+    // 6. Sensor performance mode & 20K Turbo (brand-specific CompX registers, read-only on unverified models).
+    let mut perf_raw = PerfRawDiag::default();
+    match spec.brand {
+        Brand::Pulsar => {
+            // `0x00B5` (PerformanceState): Pulsar 20,000 FPS Turbo Mode (2B sealed).
+            if let Some(raw) = read_flash(&dev, FLASH_PERF_STATE, 2) {
+                perf_raw.set_turbo("0x00B5", &raw);
+                if let Some(v) = unpack_sealed_byte(&raw).filter(|&v| v <= 1) {
+                    info.turbo_20k = Some(v == 1);
+                }
+            }
+            // `0x00B9` (SensorMode): `0=LP, 1=HP`; wired, >1kHz, or 20K Turbo auto-locks to `Corded`.
+            if let Some(raw) = read_flash(&dev, FLASH_SENSOR_MODE, 2) {
+                perf_raw.set_mode("0x00B9", &raw);
+                if let Some(v) = unpack_sealed_byte(&raw).filter(|&v| v <= 1) {
+                    info.pulsar_sensor_mode_raw = Some(v);
+                    info.sensor_mode = resolve_pulsar_sensor_mode(spec, &info, v);
+                }
+            }
+        }
+        Brand::Scyrox => {
+            // `0x00B5` (PerformanceState): Competitive Mode (`0=Standard, 1=Competitive`).
+            if let Some(raw) = read_flash(&dev, FLASH_PERF_STATE, 2) {
+                perf_raw.set_mode("0x00B5", &raw);
+                if let Some(v) = unpack_sealed_byte(&raw).filter(|&v| v <= 1) {
+                    info.sensor_mode = Some(if v == 1 {
+                        SensorMode::Competitive
+                    } else {
+                        SensorMode::Standard
+                    });
+                }
+            }
+            // `0x0008` (Scyrox20K): 20,000 FPS toggle on 3955 (V8s) only; vendor reads raw byte 0.
+            if sensor == SensorKind::Scyrox3955
+                && let Some(raw) = read_flash(&dev, FLASH_SCYROX_20K, 2)
+            {
+                perf_raw.set_turbo("0x0008", &raw);
+                if let Some(v) = unpack_sealed_byte(&raw)
+                    .filter(|&v| v <= 1)
+                    .or_else(|| raw.first().copied().filter(|&v| v <= 1))
+                {
+                    info.turbo_20k = Some(v == 1);
+                }
+            }
+        }
+        Brand::Atk => {
+            // `0x00B5` (6B row): bytes `[2..4]` marker `[0x06, 0x4F]`, bytes `[4..6]` sealed mode `0/1/2`.
+            if let Some(raw) = read_flash(&dev, FLASH_PERF_STATE, 6) {
+                perf_raw.set_mode("0x00B5(6B)", &raw);
+                if let Some((mode, marker_ok)) = decode_atk_perf_row(&raw) {
+                    info.sensor_mode = Some(mode);
+                    info.atk_perf_marker_ok = marker_ok;
+                    if marker_ok {
+                        info.turbo_20k = Some(mode == SensorMode::Extreme);
+                    }
+                }
+            }
+        }
+        Brand::Wlmouse => {}
+    }
+    if !perf_raw.is_empty() {
+        info.perf_raw = Some(perf_raw);
+    }
 
     Ok(info)
 }
@@ -1758,5 +2157,347 @@ mod tests {
         // Multi-range 10/50-step sensors stay aligned to hardware steps.
         assert_eq!(step_dpi_by(SensorKind::PulsarX1, 10_000, 10), 10_050);
         assert_eq!(step_dpi_by(SensorKind::Pulsar3950, 800, 50), 850);
+    }
+
+    #[test]
+    fn perf_mode_and_turbo_20k_codec_linkage_and_guards_match_official_protocols() {
+        // 1. Pulsar TenZ 2.0 wireless @ 1000 Hz + 20K OFF: SensorMode (0x00B9 LP/HP) & Turbo 20K (0x00B5) writable.
+        let (spec_wl, mut info_wl) = tenz_2_spec_and_info(false, Some(8000));
+        info_wl.polling_rate_hz = Some(1000);
+        info_wl.turbo_20k = Some(false);
+        info_wl.sensor_mode = resolve_pulsar_sensor_mode(&spec_wl, &info_wl, 1);
+        assert_eq!(info_wl.sensor_mode, Some(SensorMode::HighSpeed));
+        assert_eq!(
+            resolve_pulsar_sensor_mode(&spec_wl, &info_wl, 0),
+            Some(SensorMode::LowPower)
+        );
+        let caps_1k = write_capabilities(&spec_wl, &info_wl);
+        assert_eq!(
+            caps_1k.sensor_modes,
+            vec![SensorMode::LowPower, SensorMode::HighSpeed]
+        );
+        assert_eq!(caps_1k.sensor_mode_lock, None);
+        assert!(caps_1k.can_turbo_20k);
+        assert!(!caps_1k.turbo_links_perf_mode);
+
+        let p_lp = plan_write(
+            &spec_wl,
+            &info_wl,
+            WriteParam::SensorMode(SensorMode::LowPower),
+        )
+        .unwrap();
+        assert_eq!(p_lp.frames.len(), 1);
+        let f_lp = p_lp.frames[0].as_slice();
+        assert_eq!(
+            &f_lp[..8],
+            &[0x08, CMD_WRITE_FLASH, 0x00, 0x00, 0xB9, 0x02, 0x00, 0x55]
+        );
+        assert!(is_valid_reply(f_lp, CMD_WRITE_FLASH));
+
+        let p_turbo = plan_write(&spec_wl, &info_wl, WriteParam::Turbo20k(true)).unwrap();
+        let f_turbo = p_turbo.frames[0].as_slice();
+        assert_eq!(
+            &f_turbo[..8],
+            &[0x08, CMD_WRITE_FLASH, 0x00, 0x00, 0xB5, 0x02, 0x01, 0x54]
+        );
+        assert!(is_valid_reply(f_turbo, CMD_WRITE_FLASH));
+
+        // 2a. Pulsar wireless @ 1000 Hz + 20K ON: hardware locks SensorMode to Corded, Turbo 20K stays writable!
+        info_wl.turbo_20k = Some(true);
+        info_wl.sensor_mode = resolve_pulsar_sensor_mode(&spec_wl, &info_wl, 0);
+        assert_eq!(info_wl.sensor_mode, Some(SensorMode::Corded));
+        let caps_1k_20k = write_capabilities(&spec_wl, &info_wl);
+        assert!(caps_1k_20k.sensor_modes.is_empty());
+        assert_eq!(
+            caps_1k_20k.sensor_mode_lock,
+            Some(PerfLockReason::AutoCorded {
+                wired: false,
+                high_poll: false,
+                turbo_20k: true,
+            })
+        );
+        assert!(caps_1k_20k.can_turbo_20k);
+        assert!(
+            plan_write(
+                &spec_wl,
+                &info_wl,
+                WriteParam::SensorMode(SensorMode::HighSpeed)
+            )
+            .is_err()
+        );
+        assert!(plan_write(&spec_wl, &info_wl, WriteParam::Turbo20k(false)).is_ok());
+
+        // 2b. Pulsar wireless @ 2000 Hz + 20K OFF: locked by high_poll alone.
+        info_wl.polling_rate_hz = Some(2000);
+        info_wl.turbo_20k = Some(false);
+        info_wl.sensor_mode = resolve_pulsar_sensor_mode(&spec_wl, &info_wl, 1);
+        assert_eq!(info_wl.sensor_mode, Some(SensorMode::Corded));
+        let caps_2k = write_capabilities(&spec_wl, &info_wl);
+        assert!(caps_2k.sensor_modes.is_empty());
+        assert_eq!(
+            caps_2k.sensor_mode_lock,
+            Some(PerfLockReason::AutoCorded {
+                wired: false,
+                high_poll: true,
+                turbo_20k: false,
+            })
+        );
+        assert!(caps_2k.can_turbo_20k);
+        assert!(
+            plan_write(
+                &spec_wl,
+                &info_wl,
+                WriteParam::SensorMode(SensorMode::HighSpeed)
+            )
+            .is_err()
+        );
+        assert!(plan_write(&spec_wl, &info_wl, WriteParam::Turbo20k(true)).is_ok());
+
+        // 2c. Pulsar wireless @ 2000 Hz + 20K ON: reports both high_poll & turbo_20k triggers.
+        info_wl.turbo_20k = Some(true);
+        assert_eq!(
+            write_capabilities(&spec_wl, &info_wl).sensor_mode_lock,
+            Some(PerfLockReason::AutoCorded {
+                wired: false,
+                high_poll: true,
+                turbo_20k: true,
+            })
+        );
+
+        // 2d. Pulsar wired USB: locked by wired trigger.
+        let (spec_wired, mut info_wired) = tenz_2_spec_and_info(true, Some(8000));
+        info_wired.turbo_20k = Some(false);
+        info_wired.sensor_mode = resolve_pulsar_sensor_mode(&spec_wired, &info_wired, 0);
+        assert_eq!(info_wired.sensor_mode, Some(SensorMode::Corded));
+        assert!(is_pulsar_corded_locked(&spec_wired, &info_wired));
+        assert_eq!(
+            write_capabilities(&spec_wired, &info_wired).sensor_mode_lock,
+            Some(PerfLockReason::AutoCorded {
+                wired: true,
+                high_poll: false,
+                turbo_20k: false,
+            })
+        );
+        assert!(
+            plan_write(
+                &spec_wired,
+                &info_wired,
+                WriteParam::SensorMode(SensorMode::LowPower)
+            )
+            .is_err()
+        );
+
+        // 3. Scyrox CompX 3554 (V8s Scyrox3955): bidirectional linkage between 0x00B5 Competitive & 0x0008 20K.
+        let scyrox_v8s_spec = DeviceSpec {
+            vid: 0x3554,
+            pid: 0xF515,
+            default_name: "Scyrox V8s",
+            brand: Brand::Scyrox,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::Scyrox3955,
+        };
+        let mut scyrox_info = DriverInfo {
+            sensor_kind: Some(SensorKind::Scyrox3955),
+            polling_rate_hz: Some(2000),
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: Some(false),
+            ..Default::default()
+        };
+        let sc_caps = write_capabilities(&scyrox_v8s_spec, &scyrox_info);
+        assert_eq!(
+            sc_caps.sensor_modes,
+            vec![SensorMode::Standard, SensorMode::Competitive]
+        );
+        assert!(sc_caps.can_turbo_20k);
+        assert!(sc_caps.turbo_links_perf_mode);
+
+        // Enabling 20K while Standard queues [0x00B5=1, 0x0008=1]
+        let sc_on = plan_write(&scyrox_v8s_spec, &scyrox_info, WriteParam::Turbo20k(true)).unwrap();
+        assert_eq!(sc_on.frames.len(), 2);
+        assert_eq!(
+            &sc_on.frames[0].as_slice()[..8],
+            &[0x08, CMD_WRITE_FLASH, 0x00, 0x00, 0xB5, 0x02, 0x01, 0x54]
+        );
+        assert_eq!(
+            &sc_on.frames[1].as_slice()[..8],
+            &[0x08, CMD_WRITE_FLASH, 0x00, 0x00, 0x08, 0x02, 0x01, 0x54]
+        );
+        assert!(is_valid_reply(sc_on.frames[0].as_slice(), CMD_WRITE_FLASH));
+        assert!(is_valid_reply(sc_on.frames[1].as_slice(), CMD_WRITE_FLASH));
+
+        // Disabling Competitive while 20K is ON queues [0x0008=0, 0x00B5=0]
+        scyrox_info.sensor_mode = Some(SensorMode::Competitive);
+        scyrox_info.turbo_20k = Some(true);
+        let sc_off = plan_write(
+            &scyrox_v8s_spec,
+            &scyrox_info,
+            WriteParam::SensorMode(SensorMode::Standard),
+        )
+        .unwrap();
+        assert_eq!(sc_off.frames.len(), 2);
+        assert_eq!(
+            &sc_off.frames[0].as_slice()[..8],
+            &[0x08, CMD_WRITE_FLASH, 0x00, 0x00, 0x08, 0x02, 0x00, 0x55]
+        );
+        assert_eq!(
+            &sc_off.frames[1].as_slice()[..8],
+            &[0x08, CMD_WRITE_FLASH, 0x00, 0x00, 0xB5, 0x02, 0x00, 0x55]
+        );
+
+        // Legacy Scyrox3950 (`F5F7`) lacks 0x0008 20K capability
+        let scyrox_3950_spec = DeviceSpec {
+            pid: 0xF5F7,
+            default_sensor: SensorKind::Scyrox3950,
+            ..scyrox_v8s_spec
+        };
+        let sc_3950_info = DriverInfo {
+            sensor_kind: Some(SensorKind::Scyrox3950),
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: None,
+            ..Default::default()
+        };
+        assert!(!write_capabilities(&scyrox_3950_spec, &sc_3950_info).can_turbo_20k);
+        assert!(plan_write(&scyrox_3950_spec, &sc_3950_info, WriteParam::Turbo20k(true)).is_err());
+
+        // 4. ATK CompX (373B): 0x00B5 6B row codec, marker preservation & unverified CID/MID guard.
+        assert_eq!(
+            decode_atk_perf_row(&[0x00, 0x55, 0x06, 0x4F, 0x00, 0x55]),
+            Some((SensorMode::Standard, true))
+        );
+        assert_eq!(
+            decode_atk_perf_row(&[0x00, 0x55, 0x06, 0x4F, 0x01, 0x54]),
+            Some((SensorMode::Competitive, true))
+        );
+        assert_eq!(
+            decode_atk_perf_row(&[0x00, 0x55, 0x06, 0x4F, 0x02, 0x53]),
+            Some((SensorMode::Extreme, true))
+        );
+        // Corrupted seal must be rejected
+        assert_eq!(
+            decode_atk_perf_row(&[0x00, 0x55, 0x06, 0x4F, 0x02, 0x00]),
+            None
+        );
+        // Preserving live sibling prefix bytes [0..4] on 2-tier row encode
+        let preserved = encode_atk_perf_row(
+            SensorMode::Competitive,
+            Some(&[0x11, 0x44, 0x22, 0x33, 0x00, 0x55]),
+            false,
+        );
+        assert_eq!(preserved, Some([0x11, 0x44, 0x22, 0x33, 0x01, 0x54]));
+
+        let atk_spec = DeviceSpec {
+            vid: 0x373B,
+            pid: 0x10B0,
+            default_name: "ATK F1 Ultimate 2.0",
+            brand: Brand::Atk,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::AtkPaw3955Master,
+        };
+        let atk_f1_ult = DriverInfo {
+            sensor_kind: Some(SensorKind::AtkPaw3955Master),
+            cid_mid: Some((1, 8)),
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: Some(false),
+            atk_perf_marker_ok: true,
+            ..Default::default()
+        };
+        let atk_caps = write_capabilities(&atk_spec, &atk_f1_ult);
+        assert_eq!(
+            atk_caps.sensor_modes,
+            vec![
+                SensorMode::Standard,
+                SensorMode::Competitive,
+                SensorMode::Extreme
+            ]
+        );
+        assert!(atk_caps.can_turbo_20k);
+        assert_eq!(atk_caps.turbo_20k_lock, None);
+        let atk_plan = plan_write(
+            &atk_spec,
+            &atk_f1_ult,
+            WriteParam::SensorMode(SensorMode::Extreme),
+        )
+        .unwrap();
+        let atk_turbo_plan =
+            plan_write(&atk_spec, &atk_f1_ult, WriteParam::Turbo20k(true)).unwrap();
+        assert_eq!(
+            atk_turbo_plan.frames[0].as_slice(),
+            atk_plan.frames[0].as_slice()
+        );
+        assert_eq!(
+            &atk_plan.frames[0].as_slice()[..12],
+            &[
+                0x08,
+                CMD_WRITE_FLASH,
+                0x00,
+                0x00,
+                0xB5,
+                0x06,
+                0x00,
+                0x55,
+                0x06,
+                0x4F,
+                0x02,
+                0x53
+            ]
+        );
+        assert!(is_valid_reply(
+            atk_plan.frames[0].as_slice(),
+            CMD_WRITE_FLASH
+        ));
+
+        // Verified 2-tier model `(2, 83)` allows Standard/Competitive only, rejects Extreme & Turbo20k.
+        let atk_2tier = DriverInfo {
+            cid_mid: Some((2, 83)),
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: None,
+            atk_perf_marker_ok: false,
+            ..atk_f1_ult.clone()
+        };
+        assert_eq!(
+            write_capabilities(&atk_spec, &atk_2tier).sensor_modes,
+            vec![SensorMode::Standard, SensorMode::Competitive]
+        );
+        assert!(!write_capabilities(&atk_spec, &atk_2tier).can_turbo_20k);
+        assert!(
+            plan_write(
+                &atk_spec,
+                &atk_2tier,
+                WriteParam::SensorMode(SensorMode::Extreme)
+            )
+            .is_err()
+        );
+        assert!(plan_write(&atk_spec, &atk_2tier, WriteParam::Turbo20k(true)).is_err());
+
+        // Unverified ATK sub-model `(1, 59)` stays strictly read-only for both SensorMode & Turbo20k!
+        let atk_unverified = DriverInfo {
+            cid_mid: Some((1, 59)),
+            sensor_mode: Some(SensorMode::Competitive),
+            turbo_20k: Some(false),
+            atk_perf_marker_ok: true,
+            ..atk_f1_ult
+        };
+        let unv_caps = write_capabilities(&atk_spec, &atk_unverified);
+        assert!(unv_caps.sensor_modes.is_empty());
+        assert!(!unv_caps.can_turbo_20k);
+        assert_eq!(
+            unv_caps.sensor_mode_lock,
+            Some(PerfLockReason::UnverifiedModel)
+        );
+        assert_eq!(
+            unv_caps.turbo_20k_lock,
+            Some(PerfLockReason::UnverifiedModel)
+        );
+        assert!(plan_write(&atk_spec, &atk_unverified, WriteParam::Turbo20k(true)).is_err());
+        assert!(
+            plan_write(
+                &atk_spec,
+                &atk_unverified,
+                WriteParam::SensorMode(SensorMode::Standard)
+            )
+            .is_err()
+        );
     }
 }

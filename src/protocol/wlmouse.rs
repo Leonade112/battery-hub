@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use crate::hid::{HidCollection, HidError, HidHandle};
 use crate::protocol::{
-    BatteryInfo, DriverInfo, PlannedWrite, ProtocolError, RawFrame, WriteCaps, WriteParam,
-    WriteTraceReport, WriteTraceStep, collection_matches,
+    BatteryInfo, DriverInfo, PerfRawDiag, PlannedWrite, ProtocolError, RawFrame, SensorMode,
+    WriteCaps, WriteParam, WriteTraceReport, WriteTraceStep, collection_matches,
 };
 use crate::registry::{
     ConnectionMode, DeviceSpec, ProtocolKind, SensorKind, lookup_wlmouse_paired_pid,
@@ -79,8 +79,12 @@ const CMD_SET_MOTION_SYNC: u8 = 0x09;
 const CMD_GET_MOTION_SYNC: u8 = 0x89;
 const CMD_SET_RIPPLE: u8 = 0x0A;
 const CMD_GET_RIPPLE: u8 = 0x8A;
+const CMD_SET_HYPER_MODE: u8 = 0x0B;
+const CMD_GET_HYPER_MODE: u8 = 0x8B;
 const CMD_GET_DPI_MAX: u8 = 0x8C;
 const CMD_GET_SEPARATE_AXES: u8 = 0x8D;
+const CMD_SET_TURBO_MODE: u8 = 0x13;
+const CMD_GET_TURBO_MODE: u8 = 0x93;
 const CMD_GET_SPECIAL_DPI: u8 = 0x97;
 
 const DPI_MIN: u32 = 50;
@@ -791,6 +795,47 @@ fn read_driver_info_on_handle(
         info.ripple_control = Some(v == 1);
     }
 
+    // 9. Performance mode (`0x01/0x8B` High-Speed) & 20K Turbo (`0x01/0x93` Tracking/Turbo).
+    //    Unsupported models answer `0xA2`, which `feature_query_optional` cleanly maps to `None`.
+    let mut perf_raw = PerfRawDiag::default();
+    if let Some(hm_raw) = feature_query_optional(
+        dev,
+        TARGET_MOUSE,
+        PAGE_PROFILE,
+        CMD_GET_HYPER_MODE,
+        0x02,
+        &[profile],
+    ) {
+        perf_raw.set_mode("0x01/0x8B", &hm_raw);
+        if let Some(&v) = hm_raw.get(1)
+            && v <= 1
+        {
+            info.sensor_mode = Some(if v == 1 {
+                SensorMode::HighSpeed
+            } else {
+                SensorMode::Standard
+            });
+        }
+    }
+    if let Some(tm_raw) = feature_query_optional(
+        dev,
+        TARGET_MOUSE,
+        PAGE_PROFILE,
+        CMD_GET_TURBO_MODE,
+        0x02,
+        &[profile],
+    ) {
+        perf_raw.set_turbo("0x01/0x93", &tm_raw);
+        if let Some(&v) = tm_raw.get(1)
+            && v <= 1
+        {
+            info.turbo_20k = Some(v == 1);
+        }
+    }
+    if !perf_raw.is_empty() {
+        info.perf_raw = Some(perf_raw);
+    }
+
     Ok(info)
 }
 
@@ -881,6 +926,15 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_motion_sync: info.motion_sync.is_some(),
         can_angle_snapping: info.angle_snapping.is_some(),
         can_ripple_control: info.ripple_control.is_some(),
+        sensor_modes: if info.sensor_mode.is_some() {
+            vec![SensorMode::Standard, SensorMode::HighSpeed]
+        } else {
+            Vec::new()
+        },
+        sensor_mode_lock: None,
+        can_turbo_20k: info.turbo_20k.is_some(),
+        turbo_20k_lock: None,
+        turbo_links_perf_mode: info.turbo_20k.is_some() && info.sensor_mode.is_some(),
     }
 }
 
@@ -1133,6 +1187,96 @@ fn plan_write_with_stages(
                 needs_reconnect_delay: false,
             })
         }
+        WriteParam::SensorMode(mode) => {
+            if info.sensor_mode.is_none() {
+                return Err(ProtocolError::Unsupported(
+                    "High-Speed mode not supported on this WLmouse firmware",
+                ));
+            }
+            let enable_high = match mode {
+                SensorMode::Standard => false,
+                SensorMode::HighSpeed => true,
+                _ => {
+                    return Err(ProtocolError::InvalidParam(
+                        "WLmouse supports only standard / high sensor modes",
+                    ));
+                }
+            };
+            let mut frames = Vec::with_capacity(2);
+            let clear_turbo = !enable_high && info.turbo_20k == Some(true);
+            if clear_turbo {
+                let p_turbo = build_feature_payload(
+                    TARGET_MOUSE,
+                    PAGE_PROFILE,
+                    CMD_SET_TURBO_MODE,
+                    2,
+                    &[profile, 0],
+                );
+                frames.push(RawFrame::from_slice(&p_turbo));
+            }
+            let p_hyper = build_feature_payload(
+                TARGET_MOUSE,
+                PAGE_PROFILE,
+                CMD_SET_HYPER_MODE,
+                2,
+                &[profile, u8::from(enable_high)],
+            );
+            frames.push(RawFrame::from_slice(&p_hyper));
+            let summary = if clear_turbo {
+                format!(
+                    "WLmouse High-Speed = false + Turbo = false (0x01/0x13 + 0x01/0x0B, profile {profile})"
+                )
+            } else {
+                format!("WLmouse High-Speed = {enable_high} (0x01/0x0B, profile {profile})")
+            };
+            Ok(PlannedWrite {
+                summary,
+                frames,
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::Turbo20k(on) => {
+            if !caps.can_turbo_20k {
+                return Err(ProtocolError::Unsupported(
+                    "20K Turbo mode not supported on this WLmouse firmware",
+                ));
+            }
+            // Hardware constraint (`om_wl_driver_hid.ts` line 649): Turbo 20K only runs while
+            // High-Speed mode (`0x01/0x0B`) is enabled, so enabling Turbo auto-enables High-Speed first.
+            let mut frames = Vec::with_capacity(2);
+            let enable_hyper =
+                on && info.sensor_mode.is_some() && info.sensor_mode != Some(SensorMode::HighSpeed);
+            if enable_hyper {
+                let p_hyper = build_feature_payload(
+                    TARGET_MOUSE,
+                    PAGE_PROFILE,
+                    CMD_SET_HYPER_MODE,
+                    2,
+                    &[profile, 1],
+                );
+                frames.push(RawFrame::from_slice(&p_hyper));
+            }
+            let p_turbo = build_feature_payload(
+                TARGET_MOUSE,
+                PAGE_PROFILE,
+                CMD_SET_TURBO_MODE,
+                2,
+                &[profile, u8::from(on)],
+            );
+            frames.push(RawFrame::from_slice(&p_turbo));
+            let summary = if enable_hyper {
+                format!(
+                    "WLmouse 20K Turbo = true (auto-enable High-Speed 0x01/0x0B + 0x01/0x13, profile {profile})"
+                )
+            } else {
+                format!("WLmouse 20K Turbo = {on} (0x01/0x13, profile {profile})")
+            };
+            Ok(PlannedWrite {
+                summary,
+                frames,
+                needs_reconnect_delay: false,
+            })
+        }
     }
 }
 
@@ -1171,6 +1315,11 @@ fn readback_matches(
         WriteParam::MotionSync(on) => readback.motion_sync == Some(on),
         WriteParam::AngleSnapping(on) => readback.angle_snapping == Some(on),
         WriteParam::RippleControl(on) => readback.ripple_control == Some(on),
+        WriteParam::SensorMode(mode) => readback.sensor_mode == Some(mode),
+        WriteParam::Turbo20k(on) => {
+            readback.turbo_20k == Some(on)
+                && (!on || readback.sensor_mode != Some(SensorMode::Standard))
+        }
     }
 }
 
@@ -1255,6 +1404,37 @@ pub fn write_param_with_trace(
         )
     {
         live_info.wlmouse_lod_mode = lod_raw.get(2).copied();
+    }
+
+    if matches!(param, WriteParam::SensorMode(_) | WriteParam::Turbo20k(_)) {
+        if let Some(hm_raw) = feature_query_optional(
+            &dev,
+            TARGET_MOUSE,
+            PAGE_PROFILE,
+            CMD_GET_HYPER_MODE,
+            0x02,
+            &[profile],
+        ) && let Some(&v) = hm_raw.get(1)
+            && v <= 1
+        {
+            live_info.sensor_mode = Some(if v == 1 {
+                SensorMode::HighSpeed
+            } else {
+                SensorMode::Standard
+            });
+        }
+        if let Some(tm_raw) = feature_query_optional(
+            &dev,
+            TARGET_MOUSE,
+            PAGE_PROFILE,
+            CMD_GET_TURBO_MODE,
+            0x02,
+            &[profile],
+        ) && let Some(&v) = tm_raw.get(1)
+            && v <= 1
+        {
+            live_info.turbo_20k = Some(v == 1);
+        }
     }
 
     let planned = plan_write_with_stages(spec, &live_info, live_stages.as_deref(), param)?;
@@ -1396,6 +1576,9 @@ pub fn w4k_decode_settings_block(block: &[u8]) -> Option<DriverInfo> {
     let sleep_secs = (sleep_raw > 0).then_some(sleep_raw);
     let debounce_ms = Some(block[0x5A]);
     let motion_sync = Some(block[0x5C] == 1);
+    let high_mode = block[0x0A] == 1;
+    let mut perf_raw = PerfRawDiag::default();
+    perf_raw.set_mode("4K[0x0A]", &[block[0x0A]]);
 
     Some(DriverInfo {
         detected_model: Some("WLmouse Beast X 4K"),
@@ -1407,6 +1590,12 @@ pub fn w4k_decode_settings_block(block: &[u8]) -> Option<DriverInfo> {
         sleep_secs,
         debounce_ms,
         motion_sync,
+        sensor_mode: Some(if high_mode {
+            SensorMode::HighSpeed
+        } else {
+            SensorMode::Standard
+        }),
+        perf_raw: Some(perf_raw),
         sensor_kind: Some(SensorKind::Wlmouse26k),
         max_polling_rate_hz: Some(4000),
         ..Default::default()
@@ -1773,5 +1962,166 @@ mod tests {
         };
         assert!(collection_matches(&ctrl_coll, &v2_spec));
         assert!(!collection_matches(&lcd_512_coll, &v2_spec));
+    }
+
+    #[test]
+    fn hyper_mode_turbo_linkage_a2_degradation_and_4k_readonly() {
+        use crate::protocol::PerfLockReason;
+
+        let v2_spec = sample_spec(0xA856, ConnectionMode::Wireless, SensorKind::Wlmouse50k);
+        let mut info = DriverInfo {
+            active_profile: Some(2),
+            active_dpi: Some(800),
+            polling_rate_hz: Some(1000),
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: Some(false),
+            ..Default::default()
+        };
+
+        let caps = write_capabilities(&v2_spec, &info);
+        assert_eq!(
+            caps.sensor_modes,
+            vec![SensorMode::Standard, SensorMode::HighSpeed]
+        );
+        assert!(caps.can_turbo_20k);
+        assert!(caps.turbo_links_perf_mode);
+
+        // Enabling Turbo 20K while Standard automatically precedes 0x01/0x13 with 0x01/0x0B (High-Speed ON).
+        let plan_link_on = plan_write(&v2_spec, &info, WriteParam::Turbo20k(true)).unwrap();
+        assert_eq!(plan_link_on.frames.len(), 2);
+        assert_eq!(
+            &plan_link_on.frames[0].as_slice()[..8],
+            &[
+                0x00,
+                0x00,
+                TARGET_MOUSE,
+                0x02,
+                PAGE_PROFILE,
+                CMD_SET_HYPER_MODE,
+                0x02,
+                0x01
+            ]
+        );
+        assert_eq!(
+            &plan_link_on.frames[1].as_slice()[..8],
+            &[
+                0x00,
+                0x00,
+                TARGET_MOUSE,
+                0x02,
+                PAGE_PROFILE,
+                CMD_SET_TURBO_MODE,
+                0x02,
+                0x01
+            ]
+        );
+
+        // When High-Speed is already ON, enabling Turbo only sends 0x01/0x13.
+        info.sensor_mode = Some(SensorMode::HighSpeed);
+        let plan_turbo_only = plan_write(&v2_spec, &info, WriteParam::Turbo20k(true)).unwrap();
+        assert_eq!(plan_turbo_only.frames.len(), 1);
+        assert_eq!(plan_turbo_only.frames[0].as_slice()[5], CMD_SET_TURBO_MODE);
+
+        // Turning High-Speed OFF while Turbo is ON automatically turns Turbo OFF first ([0x13=0, 0x0B=0]).
+        info.turbo_20k = Some(true);
+        let plan_link_off = plan_write(
+            &v2_spec,
+            &info,
+            WriteParam::SensorMode(SensorMode::Standard),
+        )
+        .unwrap();
+        assert_eq!(plan_link_off.frames.len(), 2);
+        assert_eq!(
+            &plan_link_off.frames[0].as_slice()[..8],
+            &[
+                0x00,
+                0x00,
+                TARGET_MOUSE,
+                0x02,
+                PAGE_PROFILE,
+                CMD_SET_TURBO_MODE,
+                0x02,
+                0x00
+            ]
+        );
+        assert_eq!(
+            &plan_link_off.frames[1].as_slice()[..8],
+            &[
+                0x00,
+                0x00,
+                TARGET_MOUSE,
+                0x02,
+                PAGE_PROFILE,
+                CMD_SET_HYPER_MODE,
+                0x02,
+                0x00
+            ]
+        );
+
+        // Readback verification enforces linkage consistency.
+        let mut rb = info.clone();
+        rb.sensor_mode = Some(SensorMode::Standard);
+        rb.turbo_20k = Some(true);
+        assert!(!readback_matches(
+            &v2_spec,
+            &info,
+            &rb,
+            WriteParam::Turbo20k(true)
+        ));
+        rb.sensor_mode = Some(SensorMode::HighSpeed);
+        assert!(readback_matches(
+            &v2_spec,
+            &info,
+            &rb,
+            WriteParam::Turbo20k(true)
+        ));
+
+        // Firmware returning 0xA2 (`None`) cleanly degrades to unsupported without sending writes.
+        let unsupported_info = DriverInfo {
+            active_dpi: Some(800),
+            polling_rate_hz: Some(1000),
+            sensor_mode: None,
+            turbo_20k: None,
+            ..Default::default()
+        };
+        let caps_a2 = write_capabilities(&v2_spec, &unsupported_info);
+        assert!(caps_a2.writable);
+        assert!(caps_a2.sensor_modes.is_empty());
+        assert!(!caps_a2.can_turbo_20k);
+        assert!(!caps_a2.turbo_links_perf_mode);
+        assert!(
+            plan_write(
+                &v2_spec,
+                &unsupported_info,
+                WriteParam::SensorMode(SensorMode::HighSpeed)
+            )
+            .is_err()
+        );
+        assert!(plan_write(&v2_spec, &unsupported_info, WriteParam::Turbo20k(true)).is_err());
+
+        // Gen.1 Beast X 4K decodes block[0x0A] (highMode) cleanly as strictly read-only.
+        let mut blk = [0u8; W4K_SETTINGS_LEN];
+        blk[0x0A] = 1;
+        blk[0x0B] = 1; // 1000 Hz
+        let dec_4k = w4k_decode_settings_block(&blk).unwrap();
+        assert_eq!(dec_4k.sensor_mode, Some(SensorMode::HighSpeed));
+        assert_eq!(dec_4k.perf_raw.unwrap().mode_slice(), &[1]);
+
+        let spec_4k = DeviceSpec {
+            vid: VID_WLMOUSE,
+            pid: 0xA887,
+            default_name: "WLmouse Beast X 4K",
+            brand: Brand::Wlmouse,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Wlmouse4k,
+            default_sensor: SensorKind::Wlmouse26k,
+        };
+        let caps_4k = crate::protocol::write_capabilities(&spec_4k, &dec_4k);
+        assert!(!caps_4k.writable);
+        assert!(caps_4k.sensor_modes.is_empty());
+        assert_eq!(
+            caps_4k.sensor_mode_lock,
+            Some(PerfLockReason::ReadOnlyProtocol)
+        );
     }
 }

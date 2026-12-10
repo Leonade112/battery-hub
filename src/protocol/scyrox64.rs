@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use crate::hid::{HidCollection, HidHandle, enumerate_hid};
 use crate::protocol::{
-    BatteryInfo, DriverInfo, PlannedWrite, ProtocolError, RawFrame, WriteCaps, WriteParam,
-    WriteTraceReport, WriteTraceStep, collection_matches,
+    BatteryInfo, DriverInfo, PerfRawDiag, PlannedWrite, ProtocolError, RawFrame, SensorMode,
+    WriteCaps, WriteParam, WriteTraceReport, WriteTraceStep, collection_matches,
 };
 use crate::registry::{Brand, ConnectionMode, DeviceSpec, lookup_scyrox_v2_paired};
 
@@ -32,6 +32,7 @@ const CMD_READ_PROFILES: u8 = 0x01;
 const CMD_SET_DPI: u8 = 0x0A;
 const CMD_SET_POLLING_RATE: u8 = 0x0C;
 const CMD_SET_LOD: u8 = 0x11;
+const CMD_SET_PERFORMANCE: u8 = 0x12;
 const CMD_SET_DEBOUNCE: u8 = 0x13;
 const CMD_SET_SLEEP: u8 = 0x15;
 const CMD_SET_MOTION_SYNC: u8 = 0x16;
@@ -39,6 +40,7 @@ const CMD_VERSION_PRIMARY: u8 = 0x18;
 const CMD_VERSION_ALT: u8 = 0x21;
 const CMD_AXIS_VALUES: u8 = 0x23;
 const CMD_AXIS_FLAGS: u8 = 0x25;
+const CMD_SAMPLE_20K: u8 = 0x27;
 const CMD_ANGLE_SNAP: u8 = 0x28;
 const CMD_DEVICE_STATUS: u8 = 0x2E;
 const CMD_RIPPLE_CONTROL: u8 = 0x3C;
@@ -169,6 +171,16 @@ pub fn parse_profile_battery(frame: &[u8]) -> Option<u8> {
     Some(frame[20])
 }
 
+/// Decodes S-Center 2.0 `config[24]` performance mode (`0=Standard`, `1=Competitive`, `2=Extreme`).
+pub const fn decode_performance_mode(code: u8) -> Option<SensorMode> {
+    match code {
+        0 => Some(SensorMode::Standard),
+        1 => Some(SensorMode::Competitive),
+        2 => Some(SensorMode::Extreme),
+        _ => None,
+    }
+}
+
 /// Decoded fields of a Scyrox S-Center 2.0 (`0x01`) active profile frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedProfile {
@@ -180,6 +192,8 @@ pub struct ParsedProfile {
     pub debounce_ms: Option<u8>,
     pub sleep_secs: Option<u16>,
     pub motion_sync: Option<bool>,
+    pub sensor_mode: Option<SensorMode>,
+    pub raw_performance_byte: u8,
 }
 
 /// Decodes S-Center 2.0 single-byte polling rate index (`0..=6`) or legacy u16 Hz.
@@ -247,6 +261,8 @@ pub fn parse_profile_info(
 
     let polling_rate_hz = decode_polling_rate(config[18], config[19]);
     let lod_mm = (config[23] <= 10).then(|| (7.0 + f32::from(config[23])) / 10.0);
+    let raw_performance_byte = config[24];
+    let sensor_mode = decode_performance_mode(raw_performance_byte);
     let debounce_ms = (config[25] <= 30).then_some(config[25]);
     let sleep_ms = u32::from_le_bytes([config[27], config[28], config[29], config[30]]);
     let sleep_secs = (1_000..=86_400_000)
@@ -263,6 +279,8 @@ pub fn parse_profile_info(
         debounce_ms,
         sleep_secs,
         motion_sync,
+        sensor_mode,
+        raw_performance_byte,
     })
 }
 
@@ -346,6 +364,8 @@ struct ProfileSnapshot {
     xy: Vec<bool>,
     parsed: ParsedProfile,
     angle_snapping: Option<bool>,
+    turbo_20k: Option<bool>,
+    turbo_raw: Option<[u8; 4]>,
 }
 
 impl ProfileSnapshot {
@@ -354,6 +374,8 @@ impl ProfileSnapshot {
         axis_flags: Option<&[u8]>,
         axis_values: Option<&[u8]>,
         angle_snapping: Option<bool>,
+        turbo_20k: Option<bool>,
+        turbo_raw: Option<[u8; 4]>,
     ) -> Option<Self> {
         let parsed = parse_profile_info(config, axis_flags, axis_values)?;
         let count = config[7];
@@ -409,6 +431,8 @@ impl ProfileSnapshot {
             xy,
             parsed,
             angle_snapping,
+            turbo_20k,
+            turbo_raw,
         })
     }
 
@@ -430,6 +454,11 @@ impl ProfileSnapshot {
             .unwrap_or(1)
             .saturating_sub(1)
             .min(count.saturating_sub(1));
+        let raw_performance_byte = match info.sensor_mode {
+            Some(SensorMode::Competitive) => 1,
+            Some(SensorMode::Extreme) => 2,
+            _ => 0,
+        };
         let parsed = ParsedProfile {
             active_profile: info.active_profile.unwrap_or(1),
             active_dpi_stage: level + 1,
@@ -442,6 +471,8 @@ impl ProfileSnapshot {
             debounce_ms: info.debounce_ms,
             sleep_secs: info.sleep_secs,
             motion_sync: info.motion_sync,
+            sensor_mode: info.sensor_mode,
+            raw_performance_byte,
         };
         Self {
             dpi_slots,
@@ -453,6 +484,8 @@ impl ProfileSnapshot {
             dpi_all,
             parsed,
             angle_snapping: info.angle_snapping,
+            turbo_20k: info.turbo_20k,
+            turbo_raw: None,
         }
     }
 
@@ -486,6 +519,8 @@ fn read_profile_snapshot(dev: &HidHandle) -> Option<ProfileSnapshot> {
     let mut active_flags: Option<Vec<u8>> = None;
     let mut active_axes: Option<Vec<u8>> = None;
     let mut active_angle: Option<bool> = None;
+    let mut active_sample: Option<bool> = None;
+    let mut active_sample_raw: Option<[u8; 4]> = None;
     let mut reading_active_profile = false;
 
     while Instant::now() < deadline {
@@ -511,6 +546,8 @@ fn read_profile_snapshot(dev: &HidHandle) -> Option<ProfileSnapshot> {
                     active_flags = None;
                     active_axes = None;
                     active_angle = None;
+                    active_sample = None;
+                    active_sample_raw = None;
                 }
             }
             CMD_AXIS_FLAGS if reading_active_profile => {
@@ -518,6 +555,10 @@ fn read_profile_snapshot(dev: &HidHandle) -> Option<ProfileSnapshot> {
             }
             CMD_AXIS_VALUES if reading_active_profile => {
                 active_axes = Some(frame);
+            }
+            CMD_SAMPLE_20K if reading_active_profile && frame[4] <= 1 => {
+                active_sample = Some(frame[4] == 1);
+                active_sample_raw = Some([frame[1], frame[2], frame[3], frame[4]]);
             }
             CMD_ANGLE_SNAP if reading_active_profile && frame[4] <= 1 => {
                 active_angle = Some(frame[4] == 1);
@@ -533,6 +574,8 @@ fn read_profile_snapshot(dev: &HidHandle) -> Option<ProfileSnapshot> {
         active_flags.as_deref(),
         active_axes.as_deref(),
         active_angle,
+        active_sample,
+        active_sample_raw,
     )
 }
 
@@ -590,6 +633,15 @@ pub fn read_driver_info(
         info.sleep_secs = snap.parsed.sleep_secs;
         info.motion_sync = snap.parsed.motion_sync;
         info.angle_snapping = snap.angle_snapping;
+        info.sensor_mode = snap.parsed.sensor_mode;
+        info.turbo_20k = snap.turbo_20k;
+
+        let mut perf_raw = PerfRawDiag::default();
+        perf_raw.set_mode("0x01[24]", &[snap.parsed.raw_performance_byte]);
+        if let Some(sr) = snap.turbo_raw {
+            perf_raw.set_turbo("0x27", &sr);
+        }
+        info.perf_raw = Some(perf_raw);
     }
 
     // 4. Optional ripple-control probe (`0x3C`), ignored gracefully on older firmware.
@@ -619,6 +671,16 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_angle_snapping: info.angle_snapping.is_some(),
         // Ripple control (`0x3C`) unlocks ONLY if the live probe confirmed firmware support.
         can_ripple_control: info.ripple_control.is_some(),
+        sensor_modes: if info.sensor_mode.is_some() {
+            vec![SensorMode::Standard, SensorMode::Competitive]
+        } else {
+            Vec::new()
+        },
+        sensor_mode_lock: None,
+        // 20K FPS (`0x27`) unlocks ONLY when the `0x01` profile stream advertised sub-frame `0x27`.
+        can_turbo_20k: info.turbo_20k.is_some(),
+        turbo_20k_lock: None,
+        turbo_links_perf_mode: false,
     }
 }
 
@@ -764,6 +826,41 @@ fn plan_write_with_snapshot(
                 needs_reconnect_delay: false,
             })
         }
+        WriteParam::SensorMode(mode) => {
+            let code = match mode {
+                SensorMode::Standard => 0u8,
+                SensorMode::Competitive => 1u8,
+                _ => {
+                    return Err(ProtocolError::InvalidParam(
+                        "Scyrox64 supports only standard / competitive performance modes",
+                    ));
+                }
+            };
+            // Verified in `gaming.scyrox.net/app.js`: `simpleSetting.performance = [18, 1]`.
+            let frame = build_frame(CMD_SET_PERFORMANCE, 1, &[code]);
+            Ok(PlannedWrite {
+                summary: format!(
+                    "Scyrox64 Performance = {} (code {code}) @ cmd 0x12",
+                    mode.cli_name()
+                ),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
+        WriteParam::Turbo20k(enabled) => {
+            if info.turbo_20k.is_none() {
+                return Err(ProtocolError::Unsupported(
+                    "firmware did not advertise 20K FPS support (0x27)",
+                ));
+            }
+            // Strictly `len = 0, data = [0|1]` per `gaming.scyrox.net/app.js` (`sample: [39, 0]`).
+            let frame = build_frame(CMD_SAMPLE_20K, 0, &[u8::from(enabled)]);
+            Ok(PlannedWrite {
+                summary: format!("Scyrox64 20K FPS = {enabled} (len=0) @ cmd 0x27"),
+                frames: vec![RawFrame::from_slice(&frame)],
+                needs_reconnect_delay: false,
+            })
+        }
     }
 }
 
@@ -801,6 +898,8 @@ pub fn driver_info_matches_param(info: &DriverInfo, param: WriteParam) -> bool {
         WriteParam::MotionSync(en) => info.motion_sync == Some(en),
         WriteParam::AngleSnapping(en) => info.angle_snapping == Some(en),
         WriteParam::RippleControl(en) => info.ripple_control == Some(en),
+        WriteParam::SensorMode(mode) => info.sensor_mode == Some(mode),
+        WriteParam::Turbo20k(en) => info.turbo_20k == Some(en),
     }
 }
 
@@ -1211,5 +1310,82 @@ mod tests {
         };
         assert!(!write_capabilities(&unknown, &info).writable);
         assert!(plan_write(&unknown, &info, WriteParam::PollingRateHz(1000)).is_err());
+    }
+
+    #[test]
+    fn perf_mode_and_20k_probe_gate_match_s_center_2_0() {
+        use crate::registry::{ProtocolKind, SensorKind};
+
+        // Profile config[24] decoding for Standard (0), Competitive (1), Extreme (2).
+        let mut prof = [0u8; 64];
+        prof[0] = 0x08;
+        prof[1] = CMD_READ_PROFILES;
+        prof[3] = 38;
+        prof[4] = 0;
+        prof[6] = 0;
+        prof[7] = 1;
+        prof[8..10].copy_from_slice(&800u16.to_le_bytes());
+        prof[18] = 3; // 1000 Hz
+        prof[24] = 1; // Competitive
+        prof[63] = prof[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let parsed = parse_profile_info(&prof, None, None).unwrap();
+        assert_eq!(parsed.sensor_mode, Some(SensorMode::Competitive));
+        assert_eq!(parsed.raw_performance_byte, 1);
+
+        prof[24] = 2;
+        prof[63] = prof[..63].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let parsed_ext = parse_profile_info(&prof, None, None).unwrap();
+        assert_eq!(parsed_ext.sensor_mode, Some(SensorMode::Extreme));
+
+        let spec = DeviceSpec {
+            vid: 0x395A,
+            pid: 0x000E,
+            default_name: "Scyrox V8s",
+            brand: Brand::Scyrox,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Scyrox64,
+            default_sensor: SensorKind::Scyrox3955,
+        };
+
+        // Firmware advertising 0x27 sub-frame unlocks both SensorMode (0x12) and Turbo 20K (0x27 len=0).
+        let info_with_20k = DriverInfo {
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: Some(false),
+            ..Default::default()
+        };
+        let caps_on = write_capabilities(&spec, &info_with_20k);
+        assert_eq!(
+            caps_on.sensor_modes,
+            vec![SensorMode::Standard, SensorMode::Competitive]
+        );
+        assert!(caps_on.can_turbo_20k);
+        assert_eq!(caps_on.turbo_20k_lock, None);
+
+        let perf_plan = plan_write(
+            &spec,
+            &info_with_20k,
+            WriteParam::SensorMode(SensorMode::Competitive),
+        )
+        .unwrap();
+        let pf = perf_plan.frames[0].as_slice();
+        assert_eq!(&pf[..5], &[0x08, CMD_SET_PERFORMANCE, 0x00, 0x01, 0x01]);
+        assert!(is_valid_reply(pf));
+
+        // 0x27 MUST use len=0 (`[0x08, 0x27, 0x00, 0x00, 0|1]`) per official S-Center 2.0 protocol.js!
+        let turbo_plan = plan_write(&spec, &info_with_20k, WriteParam::Turbo20k(true)).unwrap();
+        let tf = turbo_plan.frames[0].as_slice();
+        assert_eq!(&tf[..5], &[0x08, CMD_SAMPLE_20K, 0x00, 0x00, 0x01]);
+        assert!(is_valid_reply(tf));
+
+        // Firmware that did NOT send 0x27 in the profile stream must stay strictly protected.
+        let info_no_20k = DriverInfo {
+            sensor_mode: Some(SensorMode::Standard),
+            turbo_20k: None,
+            ..Default::default()
+        };
+        let caps_off = write_capabilities(&spec, &info_no_20k);
+        assert!(!caps_off.can_turbo_20k);
+        assert_eq!(caps_off.turbo_20k_lock, None);
+        assert!(plan_write(&spec, &info_no_20k, WriteParam::Turbo20k(true)).is_err());
     }
 }
