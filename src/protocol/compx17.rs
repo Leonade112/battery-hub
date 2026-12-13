@@ -164,6 +164,15 @@ pub fn parse_battery(frame: &[u8]) -> Option<(u8, bool, Option<u16>)> {
     Some((frame[6], frame[7] == 1, voltage_mv))
 }
 
+/// Decodes a CompX polling rate code byte into Hz, accounting for early LAMZU wired/1K models
+/// (`3554:F50D/F50F`) where `0x10` encodes `1000 Hz` rather than `2000 Hz`.
+pub fn decode_polling_rate_for_spec(spec: &DeviceSpec, code: u8) -> Option<u16> {
+    if spec.brand == Brand::Lamzu && matches!(spec.pid, 0xF50D | 0xF50F) && code == 0x10 {
+        return Some(1000);
+    }
+    decode_polling_rate(code)
+}
+
 /// Decodes a CompX polling rate code byte into Hz.
 pub fn decode_polling_rate(code: u8) -> Option<u16> {
     match code {
@@ -240,6 +249,7 @@ pub const fn dpi_limits(sensor: SensorKind) -> (u32, u32, u32) {
         // 4-byte `0x000C` physical 50-DPI registers
         SensorKind::Pulsar3950 => (50, 32_000, 50), // 50 (<=30k), 100 (>30k)
         SensorKind::Scyrox3950 => (50, 30_000, 50),
+        SensorKind::Lamzu3395 => (50, 26_000, 50),
         SensorKind::AtkStep50 => (100, 30_000, 50),
         SensorKind::Wlmouse26k
         | SensorKind::Wlmouse30k
@@ -291,7 +301,7 @@ pub fn align_dpi(sensor: SensorKind, dpi: u32) -> u32 {
                 (30_100 + (((clamped - 30_100) + 50) / 100) * 100).min(max_dpi)
             }
         }
-        SensorKind::Scyrox3950 | SensorKind::AtkStep50 => {
+        SensorKind::Scyrox3950 | SensorKind::Lamzu3395 | SensorKind::AtkStep50 => {
             ((clamped + 25) / 50 * 50).clamp(min_dpi, max_dpi)
         }
         SensorKind::Wlmouse26k
@@ -422,7 +432,10 @@ pub fn encode_dpi_stage(sensor: SensorKind, dpi: u32) -> Option<Vec<u8>> {
                 .wrapping_sub(flags);
             Some(vec![low, low, flags, seal])
         }
-        SensorKind::Pulsar3950 | SensorKind::Scyrox3950 | SensorKind::AtkStep50 => {
+        SensorKind::Pulsar3950
+        | SensorKind::Scyrox3950
+        | SensorKind::Lamzu3395
+        | SensorKind::AtkStep50 => {
             let (raw, dpi_ex) = if aligned <= 30_000 {
                 (aligned / 50 - 1, 0x00u8)
             } else if sensor == SensorKind::Pulsar3950 {
@@ -495,8 +508,11 @@ pub fn decode_dpi_stage(sensor: SensorKind, data: &[u8]) -> Option<u32> {
             let dpi = if (nibble & 0x01) != 0 { base * 2 } else { base };
             (10..=50_000).contains(&dpi).then_some(dpi)
         }
-        // 4-byte 50-DPI step records at flash 0x000C (PAW3395 / PAW3950 / Scyrox V8/V6)
-        SensorKind::Pulsar3950 | SensorKind::Scyrox3950 | SensorKind::AtkStep50 => {
+        // 4-byte 50-DPI step records at flash 0x000C (PAW3395 / PAW3950 / Scyrox V8/V6 / LAMZU 3554)
+        SensorKind::Pulsar3950
+        | SensorKind::Scyrox3950
+        | SensorKind::Lamzu3395
+        | SensorKind::AtkStep50 => {
             if data.len() < 4 {
                 return None;
             }
@@ -527,6 +543,11 @@ pub fn decode_lod_mm(sensor: SensorKind, code: u8) -> Option<f32> {
     match sensor {
         SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => match code {
             0x03 => Some(0.7),
+            0x01 => Some(1.0),
+            0x02 => Some(2.0),
+            _ => None,
+        },
+        SensorKind::Lamzu3395 => match code {
             0x01 => Some(1.0),
             0x02 => Some(2.0),
             _ => None,
@@ -565,6 +586,11 @@ pub fn encode_lod_tenths(sensor: SensorKind, tenths_mm: u8) -> Option<u8> {
             20 => Some(0x02),
             _ => None,
         },
+        SensorKind::Lamzu3395 => match tenths_mm {
+            10 => Some(0x01),
+            20 => Some(0x02),
+            _ => None,
+        },
         SensorKind::Pulsar3955
         | SensorKind::AtkUltra
         | SensorKind::AtkPaw3955Master
@@ -592,6 +618,7 @@ pub fn supported_lod_tenths(sensor: SensorKind) -> Vec<u8> {
         | SensorKind::AtkPaw3955Master
         | SensorKind::AtkStep50 => (7..=17).collect(),
         SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => vec![7, 10, 20],
+        SensorKind::Lamzu3395 => vec![10, 20],
         SensorKind::Scyrox3955 => vec![7, 9, 12, 14, 16],
         SensorKind::Wlmouse26k
         | SensorKind::Wlmouse30k
@@ -603,10 +630,15 @@ pub fn supported_lod_tenths(sensor: SensorKind) -> Vec<u8> {
 /// Returns the verified auto-sleep presets (seconds) for `brand`.
 pub fn supported_sleep_secs(brand: Brand) -> Vec<u16> {
     match brand {
-        // Official Pulsar Bibimbap (`LightOffTimeOptions` without 2m) & Scyrox CompX
-        Brand::Pulsar | Brand::Scyrox => vec![10, 30, 60, 300, 600, 1800],
+        // Official Pulsar Bibimbap (`LightOffTimeOptions` without 2m), Scyrox CompX & LAMZU CompX
+        Brand::Pulsar | Brand::Scyrox | Brand::Lamzu => vec![10, 30, 60, 300, 600, 1800],
         // Official OpenMouse ATK CompX (`SLEEP_SECONDS`)
-        Brand::Atk | Brand::Wlmouse => vec![30, 60, 120, 300, 600, 1800],
+        Brand::Atk
+        | Brand::Wlmouse
+        | Brand::Zowie
+        | Brand::Mchose
+        | Brand::Razer
+        | Brand::Logitech => vec![30, 60, 120, 300, 600, 1800],
     }
 }
 
@@ -616,8 +648,15 @@ fn is_valid_sleep_secs(brand: Brand, secs: u16) -> bool {
         return false;
     }
     match brand {
-        Brand::Pulsar | Brand::Scyrox => matches!(secs, 10 | 30 | 60 | 120 | 300 | 600 | 1800),
-        Brand::Atk | Brand::Wlmouse => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
+        Brand::Pulsar | Brand::Scyrox | Brand::Lamzu => {
+            matches!(secs, 10 | 30 | 60 | 120 | 300 | 600 | 1800)
+        }
+        Brand::Atk
+        | Brand::Wlmouse
+        | Brand::Zowie
+        | Brand::Mchose
+        | Brand::Razer
+        | Brand::Logitech => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
     }
 }
 
@@ -757,14 +796,26 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     let sensor = info.sensor_kind.unwrap_or(spec.default_sensor);
     let (dpi_min, dpi_max, dpi_button_step) = dpi_limits(sensor);
 
-    let fallback_cap = match spec.connection {
-        ConnectionMode::Wired => 1000,
-        ConnectionMode::Wireless => 8000,
+    let fallback_cap = if spec.brand == Brand::Lamzu {
+        match spec.pid {
+            0xF50D | 0xF50F => 1000, // Early LAMZU 1K receiver / wired ceiling
+            0xF510 => 4000,          // Early LAMZU 4K receiver ceiling
+            _ => 1000,
+        }
+    } else {
+        match spec.connection {
+            ConnectionMode::Wired => 1000,
+            ConnectionMode::Wireless => 8000,
+        }
     };
-    let rate_cap = info
-        .max_polling_rate_hz
-        .unwrap_or(fallback_cap)
-        .max(info.polling_rate_hz.unwrap_or(0));
+    let rate_cap = if spec.brand == Brand::Lamzu && matches!(spec.pid, 0xF50D | 0xF50F) {
+        // Strictly enforce 1000 Hz ceiling on LAMZU 1K receiver / wired even if handshake reports higher.
+        1000
+    } else {
+        info.max_polling_rate_hz
+            .unwrap_or(fallback_cap)
+            .max(info.polling_rate_hz.unwrap_or(0))
+    };
     let polling_rates: Vec<u16> = [125u16, 250, 500, 1000, 2000, 4000, 8000]
         .into_iter()
         .filter(|&hz| hz <= rate_cap)
@@ -774,9 +825,9 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
 
     // ATK A9 Ultimate `(1, 3)` stores AngleSnapping at `0x00BF` instead of `0x00AF`; keep it read-only.
     let angle_register_verified = match spec.brand {
-        Brand::Pulsar | Brand::Scyrox => true,
+        Brand::Pulsar | Brand::Scyrox | Brand::Lamzu => true,
         Brand::Atk => info.cid_mid != Some((1, 3)),
-        Brand::Wlmouse => false,
+        Brand::Wlmouse | Brand::Zowie | Brand::Mchose | Brand::Razer | Brand::Logitech => false,
     };
 
     let (sensor_modes, sensor_mode_lock, can_turbo_20k, turbo_20k_lock, turbo_links_perf_mode) =
@@ -831,7 +882,12 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
                 };
                 (modes, lock, can_20k, lock_20k, false)
             }
-            Brand::Wlmouse => (Vec::new(), None, false, None, false),
+            Brand::Wlmouse
+            | Brand::Lamzu
+            | Brand::Zowie
+            | Brand::Mchose
+            | Brand::Razer
+            | Brand::Logitech => (Vec::new(), None, false, None, false),
         };
 
     WriteCaps {
@@ -854,6 +910,7 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_turbo_20k,
         turbo_20k_lock,
         turbo_links_perf_mode,
+        readonly_notice: None,
     }
 }
 
@@ -1072,7 +1129,12 @@ pub fn plan_write(
                         needs_reconnect_delay: false,
                     })
                 }
-                Brand::Wlmouse => Err(ProtocolError::Unsupported("not a CompX17 device")),
+                Brand::Wlmouse
+                | Brand::Lamzu
+                | Brand::Zowie
+                | Brand::Mchose
+                | Brand::Razer
+                | Brand::Logitech => Err(ProtocolError::Unsupported("sensor mode unsupported")),
             }
         }
         WriteParam::Turbo20k(enabled) => {
@@ -1127,7 +1189,12 @@ pub fn plan_write(
                         needs_reconnect_delay: false,
                     })
                 }
-                Brand::Wlmouse => Err(ProtocolError::Unsupported("not a CompX17 device")),
+                Brand::Wlmouse
+                | Brand::Lamzu
+                | Brand::Zowie
+                | Brand::Mchose
+                | Brand::Razer
+                | Brand::Logitech => Err(ProtocolError::Unsupported("sensor mode unsupported")),
             }
         }
     }
@@ -1589,7 +1656,7 @@ pub fn read_driver_info(
     // 3. System row (`0x0000`, 6B): polling rate, DPI stage count, active DPI stage.
     if let Some(sys) = read_flash(&dev, FLASH_SYSTEM, 6) {
         if let Some(rate_code) = unpack_sealed_byte(&sys[0..2]) {
-            info.polling_rate_hz = decode_polling_rate(rate_code);
+            info.polling_rate_hz = decode_polling_rate_for_spec(spec, rate_code);
         }
         let stage_count = unpack_sealed_byte(&sys[2..4]).filter(|&c| (1..=8).contains(&c));
         let active_idx = unpack_sealed_byte(&sys[4..6]);
@@ -1716,7 +1783,12 @@ pub fn read_driver_info(
                 }
             }
         }
-        Brand::Wlmouse => {}
+        Brand::Wlmouse
+        | Brand::Lamzu
+        | Brand::Zowie
+        | Brand::Mchose
+        | Brand::Razer
+        | Brand::Logitech => {}
     }
     if !perf_raw.is_empty() {
         info.perf_raw = Some(perf_raw);
@@ -2499,5 +2571,30 @@ mod tests {
             )
             .is_err()
         );
+
+        // Early LAMZU 3554 (`F50D` 1K receiver): strictly enforces 1000 Hz ceiling, decodes 0x10 as 1000 Hz,
+        // and uses 1.0 / 2.0 mm LOD stops.
+        let lamzu_1k = DeviceSpec {
+            vid: 0x3554,
+            pid: 0xF50D,
+            default_name: "LAMZU 1K Receiver",
+            brand: Brand::Lamzu,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::Lamzu3395,
+        };
+        assert_eq!(decode_polling_rate_for_spec(&lamzu_1k, 0x10), Some(1000));
+        assert_eq!(decode_lod_mm(SensorKind::Lamzu3395, 0x01), Some(1.0));
+        assert_eq!(decode_lod_mm(SensorKind::Lamzu3395, 0x02), Some(2.0));
+        assert_eq!(decode_lod_mm(SensorKind::Lamzu3395, 0x03), None);
+        let lamzu_info = DriverInfo {
+            sensor_kind: Some(SensorKind::Lamzu3395),
+            max_polling_rate_hz: Some(4000),
+            polling_rate_hz: Some(1000),
+            ..Default::default()
+        };
+        let lamzu_caps = write_capabilities(&lamzu_1k, &lamzu_info);
+        assert_eq!(lamzu_caps.polling_rates, vec![125, 250, 500, 1000]);
+        assert_eq!(lamzu_caps.lod_tenths_mm, vec![10, 20]);
     }
 }

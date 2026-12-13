@@ -663,6 +663,7 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_turbo_20k: info.turbo_20k.is_some(),
         turbo_20k_lock: None,
         turbo_links_perf_mode: false,
+        readonly_notice: None,
     }
 }
 

@@ -20,6 +20,7 @@ BEGIN
             VALUE "FileDescription",  "BatteryHub Wireless Mouse Battery Monitor"
             VALUE "FileVersion",      "0.1.0.0"
             VALUE "InternalName",     "battery_hub"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Leonade112 (MIT License)"
             VALUE "OriginalFilename", "battery_hub.exe"
             VALUE "ProductName",      "BatteryHub"
             VALUE "ProductVersion",   "0.1.0.0"

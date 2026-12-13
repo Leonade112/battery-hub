@@ -61,9 +61,9 @@ use crate::icon::{
     render_tray_icon_with_badge,
 };
 use crate::protocol::{
-    BatteryInfo, DriverInfo, ProtocolError, WriteCaps, WriteParam, collection_matches,
-    collection_priority, read_battery, read_driver_info, write_capabilities,
-    write_param_and_readback,
+    BatteryInfo, DriverInfo, ProtocolError, WriteCaps, WriteParam, collection_dedup_key,
+    collection_matches, collection_priority, poll_endpoint_devices, read_driver_info,
+    write_capabilities, write_param_and_readback_slot,
 };
 use crate::registry::{
     Brand, ConnectionMode, CustomDevice, DeviceSpec, ProtocolKind, load_custom_devices_next_to_exe,
@@ -134,6 +134,8 @@ pub struct TrackedDevice {
     pub key: String,
     /// Exact Windows HID collection path of the winning active endpoint (1-to-1 write routing).
     pub hid_path: Option<String>,
+    /// Protocol slot index (`0xFF` default; `1..=6` for multi-slot Logitech receivers).
+    pub device_index: u8,
     pub vid_pid: (u16, u16),
     pub name: String,
     pub custom_short_name: Option<String>,
@@ -407,6 +409,9 @@ struct RawPolledEndpoint {
     vid: u16,
     pid: u16,
     hid_path: String,
+    device_index: u8,
+    canonical_key_override: Option<String>,
+    dynamic_name: Option<String>,
     spec: DeviceSpec,
     resolved_name: String,
     custom_short: Option<String>,
@@ -415,11 +420,17 @@ struct RawPolledEndpoint {
     driver: Option<(DriverInfo, WriteCaps)>,
 }
 
+struct PollBatch {
+    raw_reads: Vec<RawPolledEndpoint>,
+    /// Active HID paths observed in this poll (used to keep sleeping multi-slot receiver mice visible).
+    present_paths: Vec<String>,
+}
+
 struct AsyncProbeResult {
     probe_gen: u64,
     flyout_gen: u64,
     force_reset_flyout: bool,
-    raw_reads: Vec<RawPolledEndpoint>,
+    batch: PollBatch,
 }
 
 /// Checks whether a delayed `WM_FLYOUT_CLOSED` notification matches the currently open Flyout
@@ -490,7 +501,7 @@ fn select_write_collection<'a>(
 fn poll_endpoints_blocking(
     custom_devices: &[CustomDevice],
     fetch_drivers_for_online: bool,
-) -> Vec<RawPolledEndpoint> {
+) -> PollBatch {
     let mut colls = enumerate_hid();
     colls.sort_by_key(|c| {
         resolve_device(c.vid, c.pid, custom_devices)
@@ -499,6 +510,7 @@ fn poll_endpoints_blocking(
     });
     let mut seen_instances: Vec<String> = Vec::new();
     let mut raw_reads = Vec::new();
+    let mut present_paths = Vec::new();
 
     for coll in &colls {
         let Some((spec, resolved_name, custom_short, is_custom)) =
@@ -516,40 +528,35 @@ fn poll_endpoints_blocking(
         if !collection_matches(coll, &spec) {
             continue;
         }
-        let instance_key = format!(
-            "{:04x}:{:04x}:{}",
-            coll.vid,
-            coll.pid,
-            coll.instance_prefix().to_ascii_lowercase()
-        );
+        let instance_key = collection_dedup_key(coll, &spec);
         if seen_instances.iter().any(|k| k == &instance_key) {
             continue;
         }
         seen_instances.push(instance_key);
+        present_paths.push(coll.path.clone());
 
-        let battery = read_battery(coll, &spec);
-        let driver = if fetch_drivers_for_online && matches!(battery, Ok(ref b) if b.online) {
-            read_driver_info(coll, &spec).ok().map(|info| {
-                let caps = write_capabilities(&spec, &info);
-                (info, caps)
-            })
-        } else {
-            None
-        };
-
-        raw_reads.push(RawPolledEndpoint {
-            vid: coll.vid,
-            pid: coll.pid,
-            hid_path: coll.path.clone(),
-            spec,
-            resolved_name,
-            custom_short,
-            is_custom,
-            battery,
-            driver,
-        });
+        let slots = poll_endpoint_devices(coll, &colls, &spec, fetch_drivers_for_online);
+        for slot in slots {
+            raw_reads.push(RawPolledEndpoint {
+                vid: coll.vid,
+                pid: coll.pid,
+                hid_path: coll.path.clone(),
+                device_index: slot.device_index,
+                canonical_key_override: slot.canonical_key,
+                dynamic_name: slot.dynamic_name,
+                spec,
+                resolved_name: resolved_name.clone(),
+                custom_short: custom_short.clone(),
+                is_custom,
+                battery: slot.battery,
+                driver: slot.driver,
+            });
+        }
     }
-    raw_reads
+    PollBatch {
+        raw_reads,
+        present_paths,
+    }
 }
 
 fn classify_write_error(err: &ProtocolError) -> WriteErrKind {
@@ -572,6 +579,7 @@ fn classify_write_error(err: &ProtocolError) -> WriteErrKind {
 fn execute_write_worker(
     device_key: &str,
     hid_path: Option<&str>,
+    device_index: u8,
     vid_pid: (u16, u16),
     dev_conn: ConnectionMode,
     param: WriteParam,
@@ -602,7 +610,7 @@ fn execute_write_worker(
         None => read_driver_info(coll, &spec).map_err(|e| classify_write_error(&e))?,
     };
 
-    match write_param_and_readback(coll, &spec, &current_info, param) {
+    match write_param_and_readback_slot(coll, &colls, &spec, device_index, &current_info, param) {
         Ok(fresh_info) => {
             let fresh_caps = write_capabilities(&spec, &fresh_info);
             Ok((fresh_info, fresh_caps))
@@ -992,6 +1000,7 @@ impl TrayApp {
             cards.push(FlyoutCard {
                 device_key: dev.key.clone(),
                 hid_path: dev.hid_path.clone(),
+                device_index: dev.device_index,
                 vid_pid: dev.vid_pid,
                 name: dev.name.clone(),
                 percent: dev.percent,
@@ -1046,12 +1055,12 @@ impl TrayApp {
         let spawned = std::thread::Builder::new()
             .name("bh-probe".into())
             .spawn(move || {
-                let raw_reads = poll_endpoints_blocking(&custom_devices, fetch_drivers);
+                let batch = poll_endpoints_blocking(&custom_devices, fetch_drivers);
                 let payload = Box::into_raw(Box::new(AsyncProbeResult {
                     probe_gen,
                     flyout_gen,
                     force_reset_flyout,
-                    raw_reads,
+                    batch,
                 }));
                 let post_ok = unsafe {
                     PostMessageW(
@@ -1248,6 +1257,7 @@ impl TrayApp {
             })
             .collect();
         let custom_devices = self.custom_devices.clone();
+        let device_index = req.device_index;
         let device_key = req.device_key;
         let device_key_fallback = device_key.clone();
         let param = req.param;
@@ -1259,6 +1269,7 @@ impl TrayApp {
                 let result = execute_write_worker(
                     &device_key,
                     hid_path.as_deref(),
+                    device_index,
                     vid_pid,
                     dev_conn,
                     param,
@@ -1364,14 +1375,9 @@ impl TrayApp {
                 tooltip: format_tooltip(&self.devices, lang),
             });
         } else {
-            let mut brand_counts = [0usize; 4];
+            let mut brand_counts = [0usize; Brand::COUNT];
             for d in displayed.into_iter().take(MAX_TRAY_SLOTS) {
-                let b_idx = match d.brand {
-                    Brand::Pulsar => 0,
-                    Brand::Scyrox => 1,
-                    Brand::Atk => 2,
-                    Brand::Wlmouse => 3,
-                };
+                let b_idx = d.brand.index();
                 let occ = brand_counts[b_idx];
                 brand_counts[b_idx] += 1;
                 desired.push(DesiredSlot {
@@ -1428,17 +1434,18 @@ impl TrayApp {
         if reload_custom {
             self.custom_devices = load_custom_devices_next_to_exe();
         }
-        let raw_reads = poll_endpoints_blocking(&self.custom_devices, false);
-        self.apply_polled_endpoints(raw_reads)
+        let batch = poll_endpoints_blocking(&self.custom_devices, false);
+        self.apply_polled_endpoints(batch)
     }
 
     /// Applies polled endpoint results (from either synchronous `poll_batteries` or asynchronous
     /// wake-check `WM_ASYNC_PROBE_DONE`): resolves canonical keys, smooths battery levels, updates
     /// exact `hid_path` bindings & cached `DriverInfo`, saves cache, and redraws taskbar/tray UI.
-    fn apply_polled_endpoints(
-        &mut self,
-        mut raw_reads: Vec<RawPolledEndpoint>,
-    ) -> Option<TraySyncReport> {
+    fn apply_polled_endpoints(&mut self, batch: PollBatch) -> Option<TraySyncReport> {
+        let PollBatch {
+            mut raw_reads,
+            present_paths,
+        } = batch;
         let now = now_unix_secs();
 
         // Collect all known wireless sibling keys (from this poll's wireless endpoints + previous
@@ -1452,7 +1459,9 @@ impl TrayApp {
                 Ok(bat) => (bat.device_addr, bat.online),
                 Err(_) => (None, false),
             };
-            let k = if let Some([a0, a1, a2]) = addr
+            let k = if let Some(ref ov) = ep.canonical_key_override {
+                ov.clone()
+            } else if let Some([a0, a1, a2]) = addr
                 && (a0 != 0 || a1 != 0 || a2 != 0)
             {
                 format!("addr_{a0:02x}{a1:02x}{a2:02x}")
@@ -1507,6 +1516,9 @@ impl TrayApp {
                 vid,
                 pid,
                 hid_path,
+                device_index,
+                canonical_key_override,
+                dynamic_name,
                 spec,
                 resolved_name,
                 custom_short,
@@ -1517,18 +1529,22 @@ impl TrayApp {
             let remembered = self.lookup_remembered_key(vid, pid).map(str::to_string);
             match read_res {
                 Ok(bat) if bat.online => {
-                    let key = resolve_canonical_key(
-                        bat.device_addr,
-                        vid,
-                        pid,
-                        spec.brand,
-                        spec.protocol,
-                        spec.connection,
-                        remembered.as_deref(),
-                        &sibling_refs,
-                        &self.cache,
-                    );
-                    self.remember_vid_pid_key(vid, pid, &key);
+                    let key = canonical_key_override.unwrap_or_else(|| {
+                        resolve_canonical_key(
+                            bat.device_addr,
+                            vid,
+                            pid,
+                            spec.brand,
+                            spec.protocol,
+                            spec.connection,
+                            remembered.as_deref(),
+                            &sibling_refs,
+                            &self.cache,
+                        )
+                    });
+                    if device_index == 0xFF {
+                        self.remember_vid_pid_key(vid, pid, &key);
+                    }
 
                     let charging = bat.charging.unwrap_or(false);
                     let target = resolve_target_percent(
@@ -1544,6 +1560,8 @@ impl TrayApp {
                     let prev_cached = self.cache.get(&key).cloned();
                     let display_name = if is_custom {
                         resolved_name.clone()
+                    } else if let Some(ref dyn_name) = dynamic_name {
+                        dyn_name.clone()
                     } else if let Some(model) = detected_model {
                         model.to_string()
                     } else if let Some(cached_name) =
@@ -1565,6 +1583,8 @@ impl TrayApp {
                             );
                             let persist_name = if is_custom {
                                 Some(resolved_name.as_str())
+                            } else if let Some(ref dyn_name) = dynamic_name {
+                                Some(dyn_name.as_str())
                             } else {
                                 detected_model
                             };
@@ -1584,6 +1604,7 @@ impl TrayApp {
                         TrackedDevice {
                             key,
                             hid_path: Some(hid_path),
+                            device_index,
                             vid_pid: (vid, pid),
                             name: display_name,
                             custom_short_name: custom_short,
@@ -1601,18 +1622,20 @@ impl TrayApp {
                 }
                 Ok(bat) => {
                     // Mouse asleep or unlinked behind active receiver -> preserve last cached level!
-                    let key = resolve_canonical_key(
-                        bat.device_addr,
-                        vid,
-                        pid,
-                        spec.brand,
-                        spec.protocol,
-                        spec.connection,
-                        remembered.as_deref(),
-                        &sibling_refs,
-                        &self.cache,
-                    );
-                    if bat.device_addr.is_some() {
+                    let key = canonical_key_override.unwrap_or_else(|| {
+                        resolve_canonical_key(
+                            bat.device_addr,
+                            vid,
+                            pid,
+                            spec.brand,
+                            spec.protocol,
+                            spec.connection,
+                            remembered.as_deref(),
+                            &sibling_refs,
+                            &self.cache,
+                        )
+                    });
+                    if device_index == 0xFF && bat.device_addr.is_some() {
                         self.remember_vid_pid_key(vid, pid, &key);
                     }
                     let cached = self.cache.get(&key);
@@ -1622,6 +1645,8 @@ impl TrayApp {
                         .or_else(|| cached.map(|c| c.level));
                     let name = if is_custom {
                         resolved_name.clone()
+                    } else if let Some(ref dyn_name) = dynamic_name {
+                        dyn_name.clone()
                     } else if let Some(model) = bat.detected_model {
                         model.to_string()
                     } else if let Some(prev) = prev_mem {
@@ -1637,6 +1662,7 @@ impl TrayApp {
                         TrackedDevice {
                             key,
                             hid_path: Some(hid_path),
+                            device_index,
                             vid_pid: (vid, pid),
                             name,
                             custom_short_name: custom_short,
@@ -1654,17 +1680,19 @@ impl TrayApp {
                 }
                 Err(_) => {
                     // Transient timeout / sleeping mouse -> keep last known cached level, never zero out.
-                    let key = resolve_canonical_key(
-                        None,
-                        vid,
-                        pid,
-                        spec.brand,
-                        spec.protocol,
-                        spec.connection,
-                        remembered.as_deref(),
-                        &sibling_refs,
-                        &self.cache,
-                    );
+                    let key = canonical_key_override.unwrap_or_else(|| {
+                        resolve_canonical_key(
+                            None,
+                            vid,
+                            pid,
+                            spec.brand,
+                            spec.protocol,
+                            spec.connection,
+                            remembered.as_deref(),
+                            &sibling_refs,
+                            &self.cache,
+                        )
+                    });
                     let cached = self.cache.get(&key);
                     let prev_mem = self.devices.iter().find(|d| d.key == key);
                     let pct = prev_mem
@@ -1672,6 +1700,8 @@ impl TrayApp {
                         .or_else(|| cached.map(|c| c.level));
                     let name = if is_custom {
                         resolved_name.clone()
+                    } else if let Some(ref dyn_name) = dynamic_name {
+                        dyn_name.clone()
                     } else if let Some(prev) = prev_mem {
                         prev.name.clone()
                     } else if let Some(c_name) = cached.and_then(|c| c.name.as_deref()) {
@@ -1685,6 +1715,7 @@ impl TrayApp {
                         TrackedDevice {
                             key,
                             hid_path: Some(hid_path),
+                            device_index,
                             vid_pid: (vid, pid),
                             name,
                             custom_short_name: custom_short,
@@ -1700,6 +1731,24 @@ impl TrayApp {
                         },
                     );
                 }
+            }
+        }
+
+        // Multi-slot Logitech sleep preservation: if a receiver is still physically plugged in
+        // (`present_paths` contains its HID path), never erase a previously seen sleeping mouse
+        // slot that missed this poll cycle — keep it visible as sleeping with cached battery.
+        for prev in &self.devices {
+            if prev.protocol == ProtocolKind::Logitech
+                && let Some(ref p) = prev.hid_path
+                && present_paths.iter().any(|cur| cur.eq_ignore_ascii_case(p))
+                && !next_devices.iter().any(|d| d.key == prev.key)
+            {
+                let mut sleeping_copy = prev.clone();
+                sleeping_copy.online = false;
+                sleeping_copy.sleeping = true;
+                sleeping_copy.charging = false;
+                sleeping_copy.voltage_mv = None;
+                next_devices.push(sleeping_copy);
             }
         }
 
@@ -2105,7 +2154,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if res.probe_gen == app.probe_gen {
                     app.probe_in_flight = false;
                 }
-                let _ = app.apply_polled_endpoints(res.raw_reads);
+                let _ = app.apply_polled_endpoints(res.batch);
                 if let Some(fh) = app.flyout_hwnd
                     && (res.flyout_gen == app.flyout_gen || res.force_reset_flyout)
                 {
@@ -2510,6 +2559,7 @@ mod tests {
         TrackedDevice {
             key: key.into(),
             hid_path: None,
+            device_index: 0xFF,
             vid_pid: (0x3710, 0x5504),
             name: name.into(),
             custom_short_name: None,

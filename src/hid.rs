@@ -66,6 +66,27 @@ impl HidCollection {
             .map(|(head, _)| head)
             .unwrap_or(&self.path)
     }
+
+    /// Groups sibling top-level collections on the SAME physical USB interface
+    /// (e.g. Logitech `0xFF00:0x0001` & `0xFF00:0x0002`, or ZOWIE DW `0xFF03` & `0xFF04`)
+    /// by stripping `&colNN` and the trailing `&NNNN` collection instance suffix.
+    pub fn physical_sibling_key(&self) -> String {
+        let lower = self.path.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.splitn(4, '#').collect();
+        if parts.len() < 4 {
+            return lower;
+        }
+        let mut hw = parts[1].to_string();
+        if let Some(col) = hw.find("&col") {
+            let end = (col + 6).min(hw.len());
+            hw.replace_range(col..end, "");
+        }
+        let mut inst = parts[2].to_string();
+        if let Some(amp) = inst.rfind('&') {
+            inst.truncate(amp);
+        }
+        format!("{hw}#{inst}")
+    }
 }
 
 /// Errors produced by low-level Win32 HID operations.
@@ -331,6 +352,30 @@ impl HidHandle {
         })
     }
 
+    /// Opens an input-only HID collection for overlapped read I/O (e.g. ZOWIE DW/U2 `0xFF04`).
+    pub fn open_read_only(coll: &HidCollection) -> Result<Self, HidError> {
+        let handle = open_raw(&coll.path, GENERIC_READ.0, true)?;
+        Ok(Self {
+            handle,
+            overlapped: true,
+            input_len: usize::from(coll.input_len),
+            output_len: usize::from(coll.output_len),
+            feature_len: usize::from(coll.feature_len),
+        })
+    }
+
+    /// Opens an output-only HID collection for overlapped write I/O (e.g. ZOWIE DW/U2 `0xFF03`).
+    pub fn open_write_only(coll: &HidCollection) -> Result<Self, HidError> {
+        let handle = open_raw(&coll.path, GENERIC_WRITE.0, true)?;
+        Ok(Self {
+            handle,
+            overlapped: true,
+            input_len: usize::from(coll.input_len),
+            output_len: usize::from(coll.output_len),
+            feature_len: usize::from(coll.feature_len),
+        })
+    }
+
     /// Opens a HID collection with zero access (`0`), sufficient for Feature report queries.
     pub fn open_feature_only(coll: &HidCollection) -> Result<Self, HidError> {
         let handle = open_raw(&coll.path, 0, false)?;
@@ -347,6 +392,16 @@ impl HidHandle {
     /// falling back to zero-access `open_feature_only` if exclusive mouse filters reject RW).
     pub fn open_feature(coll: &HidCollection) -> Result<Self, HidError> {
         Self::open_rw(coll).or_else(|_| Self::open_feature_only(coll))
+    }
+
+    /// Returns the collection's Input report length in bytes (including leading Report ID).
+    pub fn input_len(&self) -> usize {
+        self.input_len
+    }
+
+    /// Returns the collection's Output report length in bytes (including leading Report ID).
+    pub fn output_len(&self) -> usize {
+        self.output_len
     }
 
     /// Returns the collection's Feature report length in bytes (including leading Report ID).

@@ -2,7 +2,7 @@
 name = "battery_hub"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "MIT"
 description = "Ultra-lightweight Windows wireless mouse battery monitor (Win32 Native HID & Tray)"
 
 [dependencies.windows]

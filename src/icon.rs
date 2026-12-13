@@ -88,6 +88,31 @@ pub const fn brand_accent_color(brand: Brand, brand_slot: usize, light_taskbar: 
         (Brand::Wlmouse, false, false) => Rgb::new(0xFF, 0x6B, 0x9D),
         (Brand::Wlmouse, true, true) => Rgb::new(0xD8, 0x43, 0x15),
         (Brand::Wlmouse, true, false) => Rgb::new(0xFF, 0x8A, 0x65),
+
+        (Brand::Lamzu, false, true) => Rgb::new(0x00, 0x83, 0x8F),
+        (Brand::Lamzu, false, false) => Rgb::new(0x4D, 0xE1, 0xEC),
+        (Brand::Lamzu, true, true) => Rgb::new(0x00, 0x69, 0x5C),
+        (Brand::Lamzu, true, false) => Rgb::new(0x64, 0xFF, 0xDA),
+
+        (Brand::Zowie, false, true) => Rgb::new(0xB7, 0x1C, 0x1C),
+        (Brand::Zowie, false, false) => Rgb::new(0xFF, 0x6E, 0x6E),
+        (Brand::Zowie, true, true) => Rgb::new(0x88, 0x0E, 0x4F),
+        (Brand::Zowie, true, false) => Rgb::new(0xFF, 0x80, 0xAB),
+
+        (Brand::Mchose, false, true) => Rgb::new(0x5E, 0x35, 0xB1),
+        (Brand::Mchose, false, false) => Rgb::new(0xB3, 0x88, 0xFF),
+        (Brand::Mchose, true, true) => Rgb::new(0x28, 0x35, 0x93),
+        (Brand::Mchose, true, false) => Rgb::new(0x8C, 0x9E, 0xFF),
+
+        (Brand::Razer, false, true) => Rgb::new(0x1B, 0x8A, 0x2D),
+        (Brand::Razer, false, false) => Rgb::new(0x44, 0xD6, 0x2C),
+        (Brand::Razer, true, true) => Rgb::new(0x2E, 0x7D, 0x32),
+        (Brand::Razer, true, false) => Rgb::new(0x69, 0xF0, 0xAE),
+
+        (Brand::Logitech, false, true) => Rgb::new(0x00, 0x78, 0xD4),
+        (Brand::Logitech, false, false) => Rgb::new(0x00, 0xB8, 0xFC),
+        (Brand::Logitech, true, true) => Rgb::new(0x02, 0x77, 0xBD),
+        (Brand::Logitech, true, false) => Rgb::new(0x40, 0xC4, 0xFF),
     }
 }
 

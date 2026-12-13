@@ -935,6 +935,7 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         can_turbo_20k: info.turbo_20k.is_some(),
         turbo_20k_lock: None,
         turbo_links_perf_mode: info.turbo_20k.is_some() && info.sensor_mode.is_some(),
+        readonly_notice: None,
     }
 }
 
@@ -1241,7 +1242,7 @@ fn plan_write_with_stages(
                     "20K Turbo mode not supported on this WLmouse firmware",
                 ));
             }
-            // Hardware constraint (`om_wl_driver_hid.ts` line 649): Turbo 20K only runs while
+            // Hardware constraint: Turbo 20K only runs while
             // High-Speed mode (`0x01/0x0B`) is enabled, so enabling Turbo auto-enables High-Speed first.
             let mut frames = Vec::with_capacity(2);
             let enable_hyper =

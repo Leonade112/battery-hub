@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::registry::{
-    Brand, ConnectionMode, ProtocolKind, VID_ATK, VID_COMPX, VID_PULSAR, VID_SCYROX_V2,
-    VID_WLMOUSE, wlmouse_canonical_pid,
+    Brand, ConnectionMode, ProtocolKind, VID_ATK, VID_COMPX, VID_LAMZU_37B0, VID_LAMZU_373E,
+    VID_LOGITECH, VID_MCHOSE_41E4, VID_MCHOSE_3837, VID_MCHOSE_5253, VID_MCHOSE_A5, VID_PULSAR,
+    VID_RAZER, VID_SCYROX_V2, VID_WLMOUSE, VID_ZOWIE, wlmouse_canonical_pid,
 };
 
 /// Disconnect / gap threshold after which cached baseline resets (30 minutes).
@@ -89,6 +90,34 @@ fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
                     || lower.contains("strider")
                     || lower.contains("miao")
             }
+            Brand::Lamzu => {
+                lower.contains("lamzu")
+                    || lower.contains("maya")
+                    || lower.contains("atlantis")
+                    || lower.contains("thorn")
+                    || lower.contains("inca")
+                    || lower.contains("paro")
+                    || lower.contains("tachi")
+            }
+            Brand::Zowie => lower.contains("zowie") || lower.contains("benq"),
+            Brand::Mchose => lower.contains("mchose"),
+            Brand::Razer => {
+                lower.contains("razer")
+                    || lower.contains("viper")
+                    || lower.contains("deathadder")
+                    || lower.contains("basilisk")
+                    || lower.contains("cobra")
+                    || lower.contains("naga")
+                    || lower.contains("orochi")
+            }
+            Brand::Logitech => {
+                lower.contains("logitech")
+                    || lower.contains("superlight")
+                    || lower.contains("lightspeed")
+                    || lower.contains("mx master")
+                    || lower.contains("g pro")
+                    || lower.contains("g502")
+            }
         };
         if hit {
             return true;
@@ -103,6 +132,20 @@ fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
         }
         Brand::Atk => k.starts_with(&format!("{VID_ATK:04x}_")),
         Brand::Wlmouse => k.starts_with(&format!("{VID_WLMOUSE:04x}_")),
+        Brand::Lamzu => {
+            k.starts_with(&format!("{VID_LAMZU_373E:04x}_"))
+                || k.starts_with(&format!("{VID_LAMZU_37B0:04x}_"))
+                || k.starts_with(&format!("{VID_COMPX:04x}_"))
+        }
+        Brand::Zowie => k.starts_with(&format!("{VID_ZOWIE:04x}_")),
+        Brand::Mchose => {
+            k.starts_with(&format!("{VID_MCHOSE_A5:04x}_"))
+                || k.starts_with(&format!("{VID_MCHOSE_3837:04x}_"))
+                || k.starts_with(&format!("{VID_MCHOSE_5253:04x}_"))
+                || k.starts_with(&format!("{VID_MCHOSE_41E4:04x}_"))
+        }
+        Brand::Razer => k.starts_with(&format!("{VID_RAZER:04x}_")),
+        Brand::Logitech => k.starts_with("logi_") || k.starts_with(&format!("{VID_LOGITECH:04x}_")),
     }
 }
 
@@ -200,8 +243,39 @@ pub fn resolve_canonical_key(
     make_device_key(None, vid, pid)
 }
 
+/// Piecewise linear interpolation of a monotonic-descending millivolt discharge curve
+/// (`mv_table[0] >= mv_table[1] >= ...` -> `pct_table`), clamped to `0..=100`.
+pub fn interpolate_voltage_percent(mv: u16, mv_table: &[u16], pct_table: &[u8]) -> u8 {
+    let n = mv_table.len().min(pct_table.len());
+    if n == 0 {
+        return 0;
+    }
+    if mv >= mv_table[0] {
+        return pct_table[0].min(100);
+    }
+    if mv <= mv_table[n - 1] {
+        return pct_table[n - 1].min(100);
+    }
+    for i in 0..(n - 1) {
+        let hi_mv = mv_table[i];
+        let lo_mv = mv_table[i + 1];
+        if mv <= hi_mv && mv >= lo_mv {
+            let span = u32::from(hi_mv.saturating_sub(lo_mv));
+            if span == 0 {
+                return pct_table[i].min(100);
+            }
+            let hi_pct = u32::from(pct_table[i]);
+            let lo_pct = u32::from(pct_table[i + 1]);
+            let num = u32::from(mv.saturating_sub(lo_mv)) * hi_pct.saturating_sub(lo_pct);
+            return (lo_pct + (num + span / 2) / span).min(100) as u8;
+        }
+    }
+    pct_table[n - 1].min(100)
+}
+
 /// Resolves the raw unsmoothed target percentage from protocol outputs.
-/// CompX 17B prefers Bibimbap's voltage curve (`voltage_percent`) with firmware `0%`/`100%` edges.
+/// CompX 17B prefers Bibimbap's voltage curve (`voltage_percent`) with firmware `0%`/`100%` edges;
+/// ZOWIE & Logitech use voltage-curve fallback when direct firmware percentage isn't provided.
 pub fn resolve_target_percent(
     protocol: ProtocolKind,
     raw_percent: Option<u8>,
@@ -218,10 +292,14 @@ pub fn resolve_target_percent(
             }
             voltage_percent.or(raw_percent)
         }
+        ProtocolKind::Zowie | ProtocolKind::Logitech => raw_percent.or(voltage_percent),
         ProtocolKind::Scyrox64
         | ProtocolKind::Nordic54
         | ProtocolKind::Wlmouse
-        | ProtocolKind::Wlmouse4k => raw_percent,
+        | ProtocolKind::Wlmouse4k
+        | ProtocolKind::Lamzu
+        | ProtocolKind::Mchose
+        | ProtocolKind::Razer => raw_percent,
     }
 }
 

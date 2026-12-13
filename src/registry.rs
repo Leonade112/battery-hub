@@ -10,6 +10,15 @@ pub const VID_SCYROX_V2: u16 = 0x395A;
 pub const VID_ATK: u16 = 0x373B;
 pub const VID_COMPX: u16 = 0x3554;
 pub const VID_WLMOUSE: u16 = 0x36A7;
+pub const VID_LAMZU_373E: u16 = 0x373E;
+pub const VID_LAMZU_37B0: u16 = 0x37B0;
+pub const VID_ZOWIE: u16 = 0x04A5;
+pub const VID_MCHOSE_A5: u16 = 0x2023;
+pub const VID_MCHOSE_3837: u16 = 0x3837;
+pub const VID_MCHOSE_5253: u16 = 0x5253;
+pub const VID_MCHOSE_41E4: u16 = 0x41E4;
+pub const VID_RAZER: u16 = 0x1532;
+pub const VID_LOGITECH: u16 = 0x046D;
 
 /// Physical transport mode of a specific USB PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,13 +44,36 @@ pub enum Brand {
     Scyrox,
     Atk,
     Wlmouse,
+    Lamzu,
+    Zowie,
+    Mchose,
+    Razer,
+    Logitech,
+}
+
+impl Brand {
+    pub const COUNT: usize = 9;
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Pulsar => 0,
+            Self::Scyrox => 1,
+            Self::Atk => 2,
+            Self::Wlmouse => 3,
+            Self::Lamzu => 4,
+            Self::Zowie => 5,
+            Self::Mchose => 6,
+            Self::Razer => 7,
+            Self::Logitech => 8,
+        }
+    }
 }
 
 /// Wire protocol family spoken by a device's vendor HID collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolKind {
     /// CompX / Nordic 52833/52840 17-byte Report 0x08 (`FF02:0002`, `0x55` checksum).
-    /// Used by Pulsar Bibimbap (`cMouse`), ATK F1 V2, and Scyrox `3554` revision.
+    /// Used by Pulsar Bibimbap (`cMouse`), ATK F1 V2, Scyrox `3554`, and early LAMZU (`3554`).
     Compx17,
     /// Scyrox S-Center 2.0 64-byte Report 0x08 (`FF00:0002`, additive checksum at byte 63).
     /// Used by Scyrox V8s / V6s (`VID 0x395A`) and V12M.
@@ -54,6 +86,16 @@ pub enum ProtocolKind {
     Wlmouse,
     /// WLmouse Gen.1 Beast X 4K (`0xA887` / `0xA888`) Interrupt Report 0x04 (`0x1A` battery + `0x05` settings, read-only).
     Wlmouse4k,
+    /// LAMZU Aurora (`VID 0x373E` strict PID whitelist & `VID 0x37B0`) CompX Feature Report 0 (`FFFF`, `feature_len <= 65`).
+    Lamzu,
+    /// BenQ ZOWIE (`VID 0x04A5`) driverless read-only battery/voltage protocol (CW `8005/8006` + U2/DW `8008/800A`).
+    Zowie,
+    /// MCHOSE multi-branch router (`2023` A5 Gen1 RO, `3837/5253/41E4` L7/M7/A7/K7 Feature-invert RW, `3837` M HUB V3+ RO, `3837:4245/418C` G3 V2 RO).
+    Mchose,
+    /// Razer (`VID 0x1532`) 91-byte Feature Report protocol (byte-88 XOR CRC, single-interface anti-fanout).
+    Razer,
+    /// Logitech (`VID 0x046D`) HID++ 2.0 protocol (`0xFF00` 7B/20B & BLE `0xFF43`, multi-slot receiver + `0x8100` onboard guard).
+    Logitech,
 }
 
 /// Sensor DPI and LOD encoding profile for CompX 17-byte flash layouts and WLmouse tiers.
@@ -69,6 +111,8 @@ pub enum SensorKind {
     Scyrox3955,
     /// Scyrox legacy V8/V6 (`3554` + 3950): 4B 50-step DPI at `0x000C`, LOD `3=0.7, 1=1.0, 2=2.0 mm`.
     Scyrox3950,
+    /// Early LAMZU CompX (`3554`: Atlantis / Maya / Thorn): 4B 50-step DPI at `0x000C` (50..26000), LOD `1=1.0, 2=2.0 mm`.
+    Lamzu3395,
     /// ATK PAW3950Ultra (F1 V2 Ultimate/Extreme/Leviatan): 4B DPI at `0x000C` (10..42000), LOD `(code+6)/10 mm`.
     AtkUltra,
     /// ATK PAW3395 / PAW3395Ultra (step 50): 4B DPI at `0x000C` (100..30000), LOD `(code+6)/10 mm`.
@@ -81,7 +125,7 @@ pub enum SensorKind {
     Wlmouse30k,
     /// WLmouse 50,000 DPI tier (Beast X V2 / Huan M): 50..=50000 (native 1-DPI step), LODMulti `0.7..=1.7 mm`.
     Wlmouse50k,
-    /// Protocol does not use CompX flash sensor tables (e.g. Scyrox64 / Nordic54).
+    /// Protocol does not use CompX flash sensor tables (e.g. Scyrox64 / Nordic54 / Zowie / Mchose / Razer / Logitech).
     Native,
 }
 
@@ -1068,6 +1112,1237 @@ pub const KNOWN_DEVICES: &[DeviceSpec] = &[
         ProtocolKind::Wlmouse4k,
         SensorKind::Wlmouse26k,
     ),
+    // =========================================================================
+    // 7. LAMZU (Early CompX 3554 + Aurora 373E strict whitelist & 37B0)
+    // =========================================================================
+    // Early CompX 17B (`VID 0x3554`: Atlantis / Maya / Thorn)
+    entry(
+        VID_COMPX,
+        0xF50D,
+        "LAMZU 1K Receiver",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Lamzu3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF50F,
+        "LAMZU Atlantis / Maya / Thorn",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Compx17,
+        SensorKind::Lamzu3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF510,
+        "LAMZU 4K Receiver",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Lamzu3395,
+    ),
+    // Aurora CompX Feature 0 (`VID 0x373E` — STRICT LAMZU-ONLY PID WHITELIST; excludes non-LAMZU OEMs!)
+    entry(
+        VID_LAMZU_373E,
+        0x0016,
+        "LAMZU Maya X V2",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_373E,
+        0x001C,
+        "LAMZU Maya X",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_373E,
+        0x001D,
+        "LAMZU Maya X (1K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_373E,
+        0x001E,
+        "LAMZU Maya X (8K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    // Aurora CompX Feature 0 (`VID 0x37B0` — LAMZU own VID; DFU bootloaders 0x0002/0004/0008/000A excluded!)
+    entry(
+        VID_LAMZU_37B0,
+        0x0001,
+        "LAMZU Aurora 8K Receiver",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0003,
+        "LAMZU Aurora 1K Receiver",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0005,
+        "LAMZU Tachi",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x000B,
+        "LAMZU Tachi (1K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x000C,
+        "LAMZU Tachi (8K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0007,
+        "LAMZU Paro Aurora",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x000D,
+        "LAMZU Paro Aurora (1K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x000E,
+        "LAMZU Paro Aurora (8K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0009,
+        "LAMZU Inca 8K",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x000F,
+        "LAMZU Inca (1K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0010,
+        "LAMZU Inca 8K",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0011,
+        "LAMZU Maya",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0013,
+        "LAMZU Maya (1K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0015,
+        "LAMZU Maya (8K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0017,
+        "LAMZU Thorn",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0019,
+        "LAMZU Thorn (1K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x001B,
+        "LAMZU Thorn (8K)",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x001F,
+        "LAMZU Maya X V2",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0025,
+        "LAMZU Atlantis OG Champion",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0027,
+        "LAMZU Atlantis OG Champion",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x0028,
+        "LAMZU Atlantis Mini",
+        Brand::Lamzu,
+        ConnectionMode::Wired,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LAMZU_37B0,
+        0x002B,
+        "LAMZU Atlantis Mini",
+        Brand::Lamzu,
+        ConnectionMode::Wireless,
+        ProtocolKind::Lamzu,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 8. BenQ ZOWIE (VID 0x04A5, strictly read-only driverless hardware)
+    // =========================================================================
+    entry(
+        VID_ZOWIE,
+        0x8005,
+        "ZOWIE EC-CW",
+        Brand::Zowie,
+        ConnectionMode::Wired,
+        ProtocolKind::Zowie,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ZOWIE,
+        0x8006,
+        "ZOWIE EC-CW",
+        Brand::Zowie,
+        ConnectionMode::Wireless,
+        ProtocolKind::Zowie,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ZOWIE,
+        0x8008,
+        "ZOWIE U2 Wireless",
+        Brand::Zowie,
+        ConnectionMode::Wireless,
+        ProtocolKind::Zowie,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ZOWIE,
+        0x800A,
+        "ZOWIE DW 4K Receiver",
+        Brand::Zowie,
+        ConnectionMode::Wireless,
+        ProtocolKind::Zowie,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 9. MCHOSE (4 strictly isolated sub-protocol families)
+    // =========================================================================
+    // Branch 1: VID 0x2023 A5 Gen1 (CompX Feature 0 `0x83`, read-only)
+    entry(
+        VID_MCHOSE_A5,
+        0xF013,
+        "MCHOSE A5 Pro",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_A5,
+        0xF015,
+        "MCHOSE A5 Pro Max",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_A5,
+        0xF017,
+        "MCHOSE A5 Pro",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_A5,
+        0xF018,
+        "MCHOSE A5 Ultra",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_A5,
+        0xF019,
+        "MCHOSE A5 Pro Max",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    // Branch 2: Bitwise-inverted Feature `0x12`/`0x11` (L7 / M7 / A7 / K7, verified RW)
+    entry(
+        VID_MCHOSE_5253,
+        0x1020,
+        "MCHOSE L7 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_5253,
+        0x0011,
+        "MCHOSE M7 Ultra",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_5253,
+        0x1011,
+        "MCHOSE M7 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_5253,
+        0x00B0,
+        "MCHOSE A7 Ultra",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_5253,
+        0x00B1,
+        "MCHOSE A7 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x1001,
+        "MCHOSE L7 Pro (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x100A,
+        "MCHOSE M7 Pro (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x100B,
+        "MCHOSE A7 Pro (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x100C,
+        "MCHOSE A7 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x1012,
+        "MCHOSE K7 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x4015,
+        "MCHOSE L7 Ultra",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x4018,
+        "MCHOSE M7 Pro",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x4019,
+        "MCHOSE A7 Pro",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x4021,
+        "MCHOSE A7 Ultra",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x4023,
+        "MCHOSE K7 Ultra",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_41E4,
+        0x1101,
+        "MCHOSE L7 Ultra+",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_41E4,
+        0x1102,
+        "MCHOSE L7 Ultra+",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    // Branch 3: VID 0x3837 M HUB `0x4D/0x0900` V3+ (read-only)
+    entry(
+        VID_MCHOSE_3837,
+        0x1014,
+        "MCHOSE A7 V2 / V3 (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x1016,
+        "MCHOSE K7 V2 (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x1018,
+        "MCHOSE L7 V2 (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x101C,
+        "MCHOSE A7 V3 (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x101D,
+        "MCHOSE A7 V3 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x102C,
+        "MCHOSE M7 V2 (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x102D,
+        "MCHOSE K7 V2 Ultra (8K)",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x4028,
+        "MCHOSE A7 V3",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    // Branch 4: `3837:4245` / `418C` G3 V2 (strictly isolated read-only!)
+    entry(
+        VID_MCHOSE_3837,
+        0x4245,
+        "MCHOSE G3 V2",
+        Brand::Mchose,
+        ConnectionMode::Wireless,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_MCHOSE_3837,
+        0x418C,
+        "MCHOSE G3 V2",
+        Brand::Mchose,
+        ConnectionMode::Wired,
+        ProtocolKind::Mchose,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 10. Razer (VID 0x1532, 91-byte Feature Report, single-interface anti-fanout)
+    // =========================================================================
+    entry(
+        VID_RAZER,
+        0x007A,
+        "Razer Viper Ultimate",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x007B,
+        "Razer Viper Ultimate",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x007C,
+        "Razer DeathAdder V2 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x007D,
+        "Razer DeathAdder V2 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x0083,
+        "Razer Basilisk X HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x0086,
+        "Razer Basilisk Ultimate",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x0088,
+        "Razer Basilisk Ultimate",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x008F,
+        "Razer Naga Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x0090,
+        "Razer Naga Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x0094,
+        "Razer Orochi V2",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x009C,
+        "Razer DeathAdder V2 X HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x009E,
+        "Razer Viper Mini SE",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x009F,
+        "Razer Viper Mini SE",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00A4,
+        "Razer Mouse Dock Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00A5,
+        "Razer Viper V2 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00A6,
+        "Razer Viper V2 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00A7,
+        "Razer Naga V2 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00A8,
+        "Razer Naga V2 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00AA,
+        "Razer Basilisk V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00AB,
+        "Razer Basilisk V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00AF,
+        "Razer Cobra Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B0,
+        "Razer Cobra Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B3,
+        "Razer HyperPolling Dongle",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B4,
+        "Razer Naga V2 HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B6,
+        "Razer DeathAdder V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B7,
+        "Razer DeathAdder V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B8,
+        "Razer Viper V3 HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00B9,
+        "Razer Basilisk V3 X HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00BE,
+        "Razer DeathAdder V4 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00BF,
+        "Razer DeathAdder V4 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00C0,
+        "Razer Viper V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00C1,
+        "Razer Viper V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00C2,
+        "Razer DeathAdder V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00C3,
+        "Razer DeathAdder V3 Pro",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00C4,
+        "Razer DeathAdder V3 HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00C5,
+        "Razer DeathAdder V3 HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00CC,
+        "Razer Basilisk V3 Pro 35K",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00CD,
+        "Razer Basilisk V3 Pro 35K",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00DA,
+        "Razer Cobra HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00DB,
+        "Razer Cobra HyperSpeed",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00DE,
+        "Razer Viper V3 Pro SE",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00DF,
+        "Razer Viper V3 Pro SE",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00E0,
+        "Razer Orochi V2 (2026)",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00EF,
+        "Razer DeathAdder V4 Pro CF",
+        Brand::Razer,
+        ConnectionMode::Wired,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAZER,
+        0x00F0,
+        "Razer DeathAdder V4 Pro CF",
+        Brand::Razer,
+        ConnectionMode::Wireless,
+        ProtocolKind::Razer,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 11. Logitech (VID 0x046D, HID++ 2.0 receivers + direct-connect wireless mice)
+    // Generic wired-only office mice (e.g. 0xC077) are intentionally excluded!
+    // =========================================================================
+    // Wireless receivers (Lightspeed / Bolt / Unifying — multi-slot 1..=6, mice only)
+    entry(
+        VID_LOGITECH,
+        0xC52B,
+        "Logitech Unifying Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC539,
+        "Logitech LIGHTSPEED Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC53A,
+        "Logitech POWERPLAY Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC53F,
+        "Logitech LIGHTSPEED Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC541,
+        "Logitech LIGHTSPEED Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC545,
+        "Logitech LIGHTSPEED Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC547,
+        "Logitech LIGHTSPEED Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC548,
+        "Logitech Logi Bolt Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC54D,
+        "Logitech LIGHTSPEED 8K Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC551,
+        "Logitech LIGHTSPEED Receiver",
+        Brand::Logitech,
+        ConnectionMode::Wireless,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    // Direct-connect USB charging modes for Logitech wireless gaming mice (`dev_idx = 0xFF`)
+    entry(
+        VID_LOGITECH,
+        0xC082,
+        "Logitech G403 Wireless",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC086,
+        "Logitech G903 LIGHTSPEED",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC088,
+        "Logitech G Pro Wireless",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC08D,
+        "Logitech G502 LIGHTSPEED",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC090,
+        "Logitech G703 HERO",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC091,
+        "Logitech G903 HERO",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC094,
+        "Logitech G Pro X Superlight",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC095,
+        "Logitech G502 X PLUS",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC096,
+        "Logitech G705",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC097,
+        "Logitech G303 Shroud Edition",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC098,
+        "Logitech G502 X LIGHTSPEED",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC09A,
+        "Logitech G PRO 2 LIGHTSPEED",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC09B,
+        "Logitech PRO X SUPERLIGHT 2",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_LOGITECH,
+        0xC0A0,
+        "Logitech PRO X SUPERLIGHT 2 DEX",
+        Brand::Logitech,
+        ConnectionMode::Wired,
+        ProtocolKind::Logitech,
+        SensorKind::Native,
+    ),
 ];
 
 /// Looks up a static device descriptor by `(VID, PID)` with zero heap allocation.
@@ -1086,7 +2361,20 @@ pub const fn lookup_device(vid: u16, pid: u16) -> Option<&'static DeviceSpec> {
 pub const fn is_known_mouse_vendor(vid: u16) -> bool {
     matches!(
         vid,
-        VID_PULSAR | VID_SCYROX_V2 | VID_ATK | VID_COMPX | VID_WLMOUSE
+        VID_PULSAR
+            | VID_SCYROX_V2
+            | VID_ATK
+            | VID_COMPX
+            | VID_WLMOUSE
+            | VID_LAMZU_373E
+            | VID_LAMZU_37B0
+            | VID_ZOWIE
+            | VID_MCHOSE_A5
+            | VID_MCHOSE_3837
+            | VID_MCHOSE_5253
+            | VID_MCHOSE_41E4
+            | VID_RAZER
+            | VID_LOGITECH
     )
 }
 
@@ -1101,7 +2389,12 @@ pub const fn refine_compx_identity(
         Brand::Pulsar => lookup_pulsar_cid_mid(cid, mid),
         Brand::Atk => lookup_atk_cid_mid(cid, mid),
         Brand::Scyrox => lookup_scyrox_compx_cid_mid(cid, mid),
-        Brand::Wlmouse => None,
+        Brand::Wlmouse
+        | Brand::Lamzu
+        | Brand::Zowie
+        | Brand::Mchose
+        | Brand::Razer
+        | Brand::Logitech => None,
     }
 }
 
@@ -1368,6 +2661,11 @@ fn parse_protocol_id(raw: &str) -> Option<ProtocolKind> {
         "nordic54" | "nrf54" => Some(ProtocolKind::Nordic54),
         "wlmouse" | "wl" | "wlx" => Some(ProtocolKind::Wlmouse),
         "wlmouse4k" | "wl4k" | "beast4k" => Some(ProtocolKind::Wlmouse4k),
+        "lamzu" | "aurora" => Some(ProtocolKind::Lamzu),
+        "zowie" | "benq" => Some(ProtocolKind::Zowie),
+        "mchose" => Some(ProtocolKind::Mchose),
+        "razer" => Some(ProtocolKind::Razer),
+        "logitech" | "logi" | "hidpp" => Some(ProtocolKind::Logitech),
         _ => None,
     }
 }
@@ -1378,11 +2676,21 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
         VID_ATK => Brand::Atk,
         VID_SCYROX_V2 | VID_COMPX => Brand::Scyrox,
         VID_WLMOUSE => Brand::Wlmouse,
+        VID_LAMZU_373E | VID_LAMZU_37B0 => Brand::Lamzu,
+        VID_ZOWIE => Brand::Zowie,
+        VID_MCHOSE_A5 | VID_MCHOSE_3837 | VID_MCHOSE_5253 | VID_MCHOSE_41E4 => Brand::Mchose,
+        VID_RAZER => Brand::Razer,
+        VID_LOGITECH => Brand::Logitech,
         _ => match protocol {
             ProtocolKind::Scyrox64 => Brand::Scyrox,
             ProtocolKind::Nordic54 => Brand::Atk,
             ProtocolKind::Compx17 => Brand::Pulsar,
             ProtocolKind::Wlmouse | ProtocolKind::Wlmouse4k => Brand::Wlmouse,
+            ProtocolKind::Lamzu => Brand::Lamzu,
+            ProtocolKind::Zowie => Brand::Zowie,
+            ProtocolKind::Mchose => Brand::Mchose,
+            ProtocolKind::Razer => Brand::Razer,
+            ProtocolKind::Logitech => Brand::Logitech,
         },
     };
     let sensor = match protocol {
@@ -1390,11 +2698,19 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
             Brand::Pulsar => SensorKind::Pulsar3955,
             Brand::Atk => SensorKind::AtkUltra,
             Brand::Scyrox => SensorKind::Scyrox3955,
+            Brand::Lamzu => SensorKind::Lamzu3395,
             Brand::Wlmouse => SensorKind::Wlmouse30k,
+            Brand::Zowie | Brand::Mchose | Brand::Razer | Brand::Logitech => SensorKind::Native,
         },
         ProtocolKind::Wlmouse => SensorKind::Wlmouse30k,
         ProtocolKind::Wlmouse4k => SensorKind::Wlmouse26k,
-        ProtocolKind::Scyrox64 | ProtocolKind::Nordic54 => SensorKind::Native,
+        ProtocolKind::Scyrox64
+        | ProtocolKind::Nordic54
+        | ProtocolKind::Lamzu
+        | ProtocolKind::Zowie
+        | ProtocolKind::Mchose
+        | ProtocolKind::Razer
+        | ProtocolKind::Logitech => SensorKind::Native,
     };
     (brand, sensor)
 }
@@ -1594,6 +2910,90 @@ pub fn short_taskbar_name(display_name: &str, custom_short: Option<&str>) -> Str
         Some("Huan")
     } else if lower.contains("wlmouse 1k") {
         Some("WL1K")
+    } else if lower.contains("maya x v2") {
+        Some("MXv2")
+    } else if lower.contains("maya x") {
+        Some("MayaX")
+    } else if lower.contains("maya") {
+        Some("Maya")
+    } else if lower.contains("inca") {
+        Some("Inca")
+    } else if lower.contains("paro") {
+        Some("Paro")
+    } else if lower.contains("tachi") {
+        Some("Tachi")
+    } else if lower.contains("thorn") {
+        Some("Thorn")
+    } else if lower.contains("atlantis") {
+        Some("Atlan")
+    } else if lower.contains("lamzu") {
+        Some("Lamzu")
+    } else if lower.contains("ec-cw") {
+        Some("EC-CW")
+    } else if lower.contains("zowie") && lower.contains("u2") {
+        Some("U2")
+    } else if lower.contains("zowie") {
+        Some("Zowie")
+    } else if lower.contains("g3 v2") {
+        Some("G3V2")
+    } else if lower.contains("mchose") && lower.contains("l7") {
+        Some("L7")
+    } else if lower.contains("mchose") && lower.contains("m7") {
+        Some("M7")
+    } else if lower.contains("mchose") && lower.contains("a7") {
+        Some("A7")
+    } else if lower.contains("mchose") && lower.contains("k7") {
+        Some("K7")
+    } else if lower.contains("mchose") && lower.contains("a5") {
+        Some("A5")
+    } else if lower.contains("mchose") {
+        Some("MCH")
+    } else if lower.contains("viper v3") {
+        Some("VV3P")
+    } else if lower.contains("viper v2") {
+        Some("VV2P")
+    } else if lower.contains("viper mini") {
+        Some("VMSE")
+    } else if lower.contains("viper") {
+        Some("Viper")
+    } else if lower.contains("deathadder v4") {
+        Some("DAV4")
+    } else if lower.contains("deathadder v3") {
+        Some("DAV3")
+    } else if lower.contains("deathadder") {
+        Some("DA")
+    } else if lower.contains("basilisk") {
+        Some("Bslk")
+    } else if lower.contains("cobra") {
+        Some("Cobra")
+    } else if lower.contains("orochi") {
+        Some("Orchi")
+    } else if lower.contains("naga") {
+        Some("Naga")
+    } else if lower.contains("razer") {
+        Some("Razer")
+    } else if lower.contains("superlight 2 dex") {
+        Some("GPX2D")
+    } else if lower.contains("superlight 2") || lower.contains("pro x 2") {
+        Some("GPX2")
+    } else if lower.contains("superlight") {
+        Some("GPX")
+    } else if lower.contains("g pro 2") || lower.contains("pro 2") {
+        Some("GPW2")
+    } else if lower.contains("g pro") {
+        Some("GPW")
+    } else if lower.contains("g502") {
+        Some("G502")
+    } else if lower.contains("g303") {
+        Some("G303")
+    } else if lower.contains("g703") {
+        Some("G703")
+    } else if lower.contains("g903") {
+        Some("G903")
+    } else if lower.contains("mx master") {
+        Some("MXM")
+    } else if lower.contains("logitech") {
+        Some("Logi")
     } else if lower.contains("pulsar") {
         Some("Pulsa")
     } else if lower.contains("scyrox") {
@@ -1612,6 +3012,11 @@ pub fn short_taskbar_name(display_name: &str, custom_short: Option<&str>) -> Str
         .or_else(|| display_name.trim().strip_prefix("Scyrox "))
         .or_else(|| display_name.trim().strip_prefix("ATK "))
         .or_else(|| display_name.trim().strip_prefix("WLmouse "))
+        .or_else(|| display_name.trim().strip_prefix("LAMZU "))
+        .or_else(|| display_name.trim().strip_prefix("ZOWIE "))
+        .or_else(|| display_name.trim().strip_prefix("MCHOSE "))
+        .or_else(|| display_name.trim().strip_prefix("Razer "))
+        .or_else(|| display_name.trim().strip_prefix("Logitech "))
         .unwrap_or(display_name.trim());
     let compact: String = stripped
         .chars()
@@ -1812,5 +3217,30 @@ mod tests {
         );
         assert_eq!(short_taskbar_name("WLmouse Beast X V2", None), "BXv2");
         assert_eq!(short_taskbar_name("WLmouse Ying", None), "Ying");
+        assert_eq!(short_taskbar_name("LAMZU Maya X", None), "MayaX");
+        assert_eq!(short_taskbar_name("ZOWIE DW 4K Receiver", None), "Zowie");
+        assert_eq!(short_taskbar_name("MCHOSE G3 V2", None), "G3V2");
+        assert_eq!(
+            short_taskbar_name("Razer DeathAdder V4 Pro CF", None),
+            "DAV4"
+        );
+        assert_eq!(
+            short_taskbar_name("Logitech PRO X SUPERLIGHT 2", None),
+            "GPX2"
+        );
+
+        // Custom device parsing supports all 5 newly added protocol identifiers
+        let extra = "37B0,0099,lamzu,LAMZU Future,wireless,LZF\n\
+                     04A5,8099,zowie,ZOWIE Future,wireless,ZWF\n\
+                     3837,4999,mchose,MCHOSE Future,wireless,MCF\n\
+                     1532,00F9,razer,Razer Future,wireless,RZF\n\
+                     046D,C599,logitech,Logi Future,wireless,LGF\n";
+        let extra_list = parse_custom_devices_str(extra);
+        assert_eq!(extra_list.len(), 5);
+        assert_eq!(extra_list[0].protocol, ProtocolKind::Lamzu);
+        assert_eq!(extra_list[1].protocol, ProtocolKind::Zowie);
+        assert_eq!(extra_list[2].protocol, ProtocolKind::Mchose);
+        assert_eq!(extra_list[3].protocol, ProtocolKind::Razer);
+        assert_eq!(extra_list[4].protocol, ProtocolKind::Logitech);
     }
 }

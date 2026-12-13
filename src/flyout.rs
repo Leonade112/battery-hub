@@ -57,7 +57,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::i18n::{self, Lang};
 use crate::protocol::{
-    DriverInfo, PerfLockReason, WriteCaps, WriteParam, align_dpi_for_device, step_dpi_for_device,
+    DriverInfo, PerfLockReason, ReadOnlyNotice, WriteCaps, WriteParam, align_dpi_for_device,
+    step_dpi_for_device,
 };
 use crate::registry::{ConnectionMode, ProtocolKind, SensorKind};
 use crate::settings::{DisplayMode, WidgetSize};
@@ -196,6 +197,8 @@ pub struct PendingWrite {
     pub device_key: String,
     /// Exact Windows HID collection path observed for this mouse (1-to-1 routing across shared PIDs).
     pub hid_path: Option<String>,
+    /// Protocol slot index (`0xFF` default; `1..=6` for multi-slot Logitech receivers).
+    pub device_index: u8,
     pub vid_pid: (u16, u16),
     pub connection: ConnectionMode,
     pub param: WriteParam,
@@ -281,6 +284,8 @@ pub struct FlyoutCard {
     pub device_key: String,
     /// Exact Windows HID collection path for 1-to-1 multi-device write routing.
     pub hid_path: Option<String>,
+    /// Protocol slot index (`0xFF` default; `1..=6` for multi-slot Logitech receivers).
+    pub device_index: u8,
     pub vid_pid: (u16, u16),
     pub name: String,
     pub percent: Option<u8>,
@@ -620,6 +625,15 @@ fn drawer_logical_height(card: &FlyoutCard, kind: ParamKind) -> i32 {
         + DRAWER_BOT_GAP
 }
 
+fn readonly_notice_text(notice: ReadOnlyNotice, lang: Lang) -> &'static str {
+    let tr = i18n::strings(lang);
+    match notice {
+        ReadOnlyNotice::DriverlessHardware => tr.flyout_readonly_driverless,
+        ReadOnlyNotice::OnboardProfileMode => tr.flyout_readonly_onboard,
+        ReadOnlyNotice::ReadOnlySubmodel => tr.flyout_readonly_submodel,
+    }
+}
+
 fn card_logical_height(
     card: &FlyoutCard,
     card_idx: usize,
@@ -646,8 +660,15 @@ fn card_logical_height(
         }
         _ => 0,
     };
-    // gap (10) + divider (1) + gap (11) + rows * stride - trailing row gap + expanded drawer
-    CARD_HEADER_H + 22 + (rows.len() as i32) * PARAM_ROW_STRIDE - PARAM_ROW_GAP + extra
+    let readonly_banner_h = if !card.caps.writable && card.caps.readonly_notice.is_some() {
+        22
+    } else {
+        0
+    };
+    // gap (10) + divider (1) + gap (11) + rows * stride - trailing row gap + expanded drawer + optional notice
+    CARD_HEADER_H + 22 + (rows.len() as i32) * PARAM_ROW_STRIDE - PARAM_ROW_GAP
+        + extra
+        + readonly_banner_h
 }
 
 // Logical vertical spacing constants for the built-in Settings view card.
@@ -2999,6 +3020,7 @@ fn queue_write_param(hwnd: HWND, st: &mut FlyoutState, card_idx: usize, param: W
     st.pending_write = Some(PendingWrite {
         device_key: card.device_key.clone(),
         hid_path: card.hid_path.clone(),
+        device_index: card.device_index,
         vid_pid: card.vid_pid,
         connection: card.connection,
         param,
@@ -3730,6 +3752,8 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
                         };
                         let msg = if card.loading_driver {
                             tr.flyout_loading_driver
+                        } else if let Some(notice) = card.caps.readonly_notice {
+                            readonly_notice_text(notice, lang)
                         } else {
                             tr.flyout_battery_only
                         };
@@ -3901,6 +3925,25 @@ fn paint_flyout(hwnd: HWND, state: &mut FlyoutState) {
                                 }
                                 cy += dh;
                             }
+                        }
+                        if !card.caps.writable
+                            && let Some(notice) = card.caps.readonly_notice
+                        {
+                            let note_rc = RECT {
+                                left: ix0,
+                                top: cy + s(2),
+                                right: ix1,
+                                bottom: cy + s(20),
+                            };
+                            draw_runs(
+                                mem.0,
+                                &f_sub,
+                                readonly_notice_text(notice, lang),
+                                note_rc,
+                                th.text_secondary,
+                                TextAlign::Left,
+                                true,
+                            );
                         }
                     }
                 }
@@ -5381,6 +5424,7 @@ mod tests {
         let tenz_card = FlyoutCard {
             device_key: "addr_2d7ca5".into(),
             hid_path: Some(r"\\?\hid#vid_3710&pid_5504&mi_01#tenz".into()),
+            device_index: 0xFF,
             vid_pid: (0x3710, 0x5504),
             name: "Pulsar TenZ 2.0 Mini Misty Blue".into(),
             percent: Some(85),
@@ -5600,6 +5644,7 @@ mod tests {
         let huan_card = FlyoutCard {
             device_key: "wl_huan".into(),
             hid_path: Some(r"\\?\hid#vid_36a7&pid_a863#huan".into()),
+            device_index: 0xFF,
             vid_pid: (0x36A7, 0xA863),
             name: "WLmouse Huan".into(),
             percent: Some(88),
@@ -5701,6 +5746,7 @@ mod tests {
         let scyrox_card = FlyoutCard {
             device_key: "395a_000e".into(),
             hid_path: Some(r"\\?\hid#vid_395a&pid_000e#v8s".into()),
+            device_index: 0xFF,
             vid_pid: (0x395A, 0x000E),
             name: "Scyrox V8s".into(),
             percent: Some(72),
@@ -5741,6 +5787,7 @@ mod tests {
         let tenz_card = FlyoutCard {
             device_key: "addr_2d7ca5".into(),
             hid_path: Some(r"\\?\hid#vid_3710&pid_5504#tenz".into()),
+            device_index: 0xFF,
             vid_pid: (0x3710, 0x5504),
             name: "Pulsar TenZ 2.0 Mini Misty Blue".into(),
             percent: Some(85),
@@ -6085,6 +6132,7 @@ mod tests {
         let card_writable = FlyoutCard {
             device_key: "wl_v2".into(),
             hid_path: None,
+            device_index: 0xFF,
             vid_pid: (0x36A7, 0xA856),
             name: "WLmouse Beast X V2".into(),
             percent: Some(88),
@@ -6174,6 +6222,7 @@ mod tests {
         let card_ro = FlyoutCard {
             device_key: "atk_unv".into(),
             hid_path: None,
+            device_index: 0xFF,
             vid_pid: (0x373B, 0x11D9),
             name: "ATK F1 Ultimate 2.0+".into(),
             percent: Some(72),
@@ -6273,8 +6322,62 @@ mod tests {
                             "drawer hint '{hint}' width {w}px exceeds {drawer_inner_w}px for {lang:?} at {dpi} DPI"
                         );
                     }
+                    // Also verify card-level ReadOnlyNotice strings fit cleanly inside card inner width
+                    let f_sub =
+                        FontPair::new(dc.0, s(SUB_CJK_PX), s(SUB_LATIN_PX), FW_REGULAR.0 as i32);
+                    for notice in [
+                        ReadOnlyNotice::DriverlessHardware,
+                        ReadOnlyNotice::OnboardProfileMode,
+                        ReadOnlyNotice::ReadOnlySubmodel,
+                    ] {
+                        let txt = readonly_notice_text(notice, lang);
+                        let nw = measure_runs_width(dc.0, &f_sub, txt);
+                        assert!(
+                            nw <= ix1 - ix0,
+                            "readonly notice '{txt}' width {nw}px exceeds {}px for {lang:?} at {dpi} DPI",
+                            ix1 - ix0
+                        );
+                    }
                 }
             }
         }
+
+        // 7. Read-only notice card layout: Logitech OnboardProfileMode adds +22px banner below readable grid
+        let logi_onboard = FlyoutCard {
+            device_key: "logi_a1b2c3d4".into(),
+            hid_path: None,
+            device_index: 1,
+            vid_pid: (0x046D, 0xC547),
+            name: "Logitech PRO X SUPERLIGHT 2".into(),
+            percent: Some(92),
+            voltage_mv: None,
+            charging: false,
+            online: true,
+            loading_driver: false,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Logitech,
+            driver: Some(DriverInfo {
+                active_dpi: Some(1600),
+                active_dpi_stage: Some(1),
+                polling_rate_hz: Some(1000),
+                logi_onboard_locked: true,
+                ..Default::default()
+            }),
+            caps: WriteCaps {
+                writable: false,
+                readonly_notice: Some(ReadOnlyNotice::OnboardProfileMode),
+                ..Default::default()
+            },
+        };
+        let logi_plain = FlyoutCard {
+            caps: WriteCaps::default(),
+            ..logi_onboard.clone()
+        };
+        assert_eq!(
+            card_logical_height(&logi_onboard, 0, None, Lang::Zh),
+            card_logical_height(&logi_plain, 0, None, Lang::Zh) + 22
+        );
+        assert!(!is_param_editable(&logi_onboard, ParamKind::Dpi));
+        assert!(!is_param_editable(&logi_onboard, ParamKind::Polling));
     }
 }

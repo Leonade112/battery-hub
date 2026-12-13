@@ -30,8 +30,9 @@ use crate::battery_state::{
 use crate::hid::{HidCollection, enumerate_hid};
 use crate::i18n::Lang;
 use crate::protocol::{
-    BatteryInfo, DriverInfo, SensorMode, WriteParam, collection_matches, collection_priority,
-    plan_write, read_battery, read_driver_info, write_capabilities, write_param_with_trace,
+    BatteryInfo, DriverInfo, SensorMode, WriteParam, collection_dedup_key, collection_matches,
+    collection_priority, plan_write, poll_endpoint_devices, write_capabilities,
+    write_param_with_trace_slot,
 };
 use crate::registry::{
     Brand, ConnectionMode, CustomDevice, DeviceSpec, ProtocolKind, SensorKind,
@@ -240,7 +241,8 @@ fn print_mouse_report(
     let tr = i18n::strings(lang);
     let driver_ref = driver.as_ref().ok();
     let display_name = driver_ref
-        .and_then(|d| d.detected_model)
+        .and_then(|d| d.dynamic_model_name.as_deref())
+        .or_else(|| driver_ref.and_then(|d| d.detected_model))
         .or_else(|| battery.as_ref().ok().and_then(|b| b.detected_model))
         .unwrap_or(base_name);
 
@@ -452,12 +454,7 @@ fn run_once(verbose_raw: bool, lang: Lang) {
         if !collection_matches(c, &resolved.spec) {
             continue;
         }
-        let instance_key = format!(
-            "{:04x}:{:04x}:{}",
-            c.vid,
-            c.pid,
-            c.instance_prefix().to_ascii_lowercase()
-        );
+        let instance_key = collection_dedup_key(c, &resolved.spec);
         if seen_instances.iter().any(|k| k == &instance_key) {
             continue;
         }
@@ -470,11 +467,8 @@ fn run_once(verbose_raw: bool, lang: Lang) {
         ));
     }
 
-    outln!(
-        "{}",
-        i18n::format_once_banner(verbose_raw, targets.len(), lang)
-    );
     if targets.is_empty() {
+        outln!("{}", i18n::format_once_banner(verbose_raw, 0, lang));
         outln!("{}", tr.once_none);
         outln!("{}", tr.once_hint);
         return;
@@ -483,33 +477,47 @@ fn run_once(verbose_raw: bool, lang: Lang) {
     let mut raw_polls = Vec::with_capacity(targets.len());
     for (coll, spec, base_name, is_custom) in &targets {
         // Strictly separated calls: each opens and immediately closes its own Win32 HID handle.
-        let battery = read_battery(coll, spec);
-        let is_online = matches!(&battery, Ok(b) if b.online);
-        let driver = if is_online {
-            read_driver_info(coll, spec)
-        } else {
-            Ok(DriverInfo::default())
-        };
-        raw_polls.push((
-            *coll,
-            *spec,
-            base_name.as_str(),
-            *is_custom,
-            battery,
-            driver,
-        ));
+        let slots = poll_endpoint_devices(coll, &colls, spec, true);
+        for slot in slots {
+            let driver = match slot.driver {
+                Some((d, _)) => Ok(d),
+                None => Ok(DriverInfo::default()),
+            };
+            raw_polls.push((
+                *coll,
+                *spec,
+                base_name.as_str(),
+                *is_custom,
+                slot.canonical_key,
+                slot.dynamic_name,
+                slot.battery,
+                driver,
+            ));
+        }
+    }
+
+    outln!(
+        "{}",
+        i18n::format_once_banner(verbose_raw, raw_polls.len(), lang)
+    );
+    if raw_polls.is_empty() {
+        outln!("{}", tr.once_none);
+        outln!("{}", tr.once_hint);
+        return;
     }
 
     let sibling_keys: Vec<_> = raw_polls
         .iter()
         .filter(|(_, spec, ..)| spec.connection == ConnectionMode::Wireless)
-        .map(|(coll, spec, _, _, battery, _)| {
+        .map(|(coll, spec, _, _, key_ov, _, battery, _)| {
             let (addr, online) = match battery {
                 Ok(b) => (b.device_addr, b.online),
                 Err(_) => (None, false),
             };
             (
-                make_device_key(addr, coll.vid, coll.pid),
+                key_ov
+                    .clone()
+                    .unwrap_or_else(|| make_device_key(addr, coll.vid, coll.pid)),
                 spec.brand,
                 spec.protocol,
                 spec.connection,
@@ -528,25 +536,27 @@ fn run_once(verbose_raw: bool, lang: Lang) {
         })
         .collect();
 
-    raw_polls.sort_by_key(|r| matches!(r.4, Ok(ref b) if b.charging == Some(true)));
+    raw_polls.sort_by_key(|r| matches!(r.6, Ok(ref b) if b.charging == Some(true)));
 
     let mut cache_dirty = false;
-    for (idx, (coll, spec, base_name, is_custom, battery, driver)) in
+    for (idx, (coll, spec, base_name, is_custom, key_ov, dyn_name, battery, driver)) in
         raw_polls.into_iter().enumerate()
     {
         let smoothed = match &battery {
             Ok(bat) if bat.online => {
-                let key = resolve_canonical_key(
-                    bat.device_addr,
-                    coll.vid,
-                    coll.pid,
-                    spec.brand,
-                    spec.protocol,
-                    spec.connection,
-                    None,
-                    &sibling_refs,
-                    &cache,
-                );
+                let key = key_ov.unwrap_or_else(|| {
+                    resolve_canonical_key(
+                        bat.device_addr,
+                        coll.vid,
+                        coll.pid,
+                        spec.brand,
+                        spec.protocol,
+                        spec.connection,
+                        None,
+                        &sibling_refs,
+                        &cache,
+                    )
+                });
                 let charging = bat.charging.unwrap_or(false);
                 let target = resolve_target_percent(
                     spec.protocol,
@@ -560,6 +570,8 @@ fn run_once(verbose_raw: bool, lang: Lang) {
                         smooth_battery_level(prev.as_ref(), t, bat.percent, charging, now);
                     let persist_name = if is_custom {
                         Some(base_name)
+                    } else if let Some(ref dn) = dyn_name {
+                        Some(dn.as_str())
                     } else {
                         driver
                             .as_ref()
@@ -573,27 +585,30 @@ fn run_once(verbose_raw: bool, lang: Lang) {
                 })
             }
             Ok(bat) => {
-                let key = resolve_canonical_key(
-                    bat.device_addr,
-                    coll.vid,
-                    coll.pid,
-                    spec.brand,
-                    spec.protocol,
-                    spec.connection,
-                    None,
-                    &sibling_refs,
-                    &cache,
-                );
+                let key = key_ov.unwrap_or_else(|| {
+                    resolve_canonical_key(
+                        bat.device_addr,
+                        coll.vid,
+                        coll.pid,
+                        spec.brand,
+                        spec.protocol,
+                        spec.connection,
+                        None,
+                        &sibling_refs,
+                        &cache,
+                    )
+                });
                 cache.get(&key).map(|c| c.level)
             }
             Err(_) => None,
         };
 
+        let effective_base = dyn_name.as_deref().unwrap_or(base_name);
         print_mouse_report(
             idx + 1,
             coll,
             &spec,
-            base_name,
+            effective_base,
             smoothed,
             battery,
             driver,
@@ -812,6 +827,78 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
                 None,
                 vec![400, 800, 1600, 3200],
             ),
+            "lamzu" | "aurora" | "inca" => (
+                Brand::Lamzu,
+                ProtocolKind::Lamzu,
+                if wired { 0x0009 } else { 0x0010 },
+                SensorKind::Native,
+                "LAMZU Inca 8K (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "lamzu3554" | "atlantis" => (
+                Brand::Lamzu,
+                ProtocolKind::Compx17,
+                if wired { 0xF50F } else { 0xF50D },
+                SensorKind::Lamzu3395,
+                "LAMZU Atlantis 1K (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "zowie" | "dw" => (
+                Brand::Zowie,
+                ProtocolKind::Zowie,
+                if wired { 0x8005 } else { 0x800A },
+                SensorKind::Native,
+                "ZOWIE DW 4K Receiver (simulated driverless)",
+                None,
+                vec![],
+            ),
+            "mchose" | "l7" => (
+                Brand::Mchose,
+                ProtocolKind::Mchose,
+                if wired { 0x4015 } else { 0x1020 },
+                SensorKind::Native,
+                "MCHOSE L7 Ultra (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "mchose_g3" | "g3v2" => (
+                Brand::Mchose,
+                ProtocolKind::Mchose,
+                if wired { 0x418C } else { 0x4245 },
+                SensorKind::Native,
+                "MCHOSE G3 V2 (simulated read-only)",
+                None,
+                vec![],
+            ),
+            "razer" | "dav3" => (
+                Brand::Razer,
+                ProtocolKind::Razer,
+                if wired { 0x00B6 } else { 0x00B7 },
+                SensorKind::Native,
+                "Razer DeathAdder V3 Pro (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "logitech" | "logi" | "gpx2" => (
+                Brand::Logitech,
+                ProtocolKind::Logitech,
+                if wired { 0xC09B } else { 0xC547 },
+                SensorKind::Native,
+                "Logitech PRO X SUPERLIGHT 2 (simulated host)",
+                None,
+                vec![800],
+            ),
+            "logitech_onboard" | "logi_onboard" => (
+                Brand::Logitech,
+                ProtocolKind::Logitech,
+                if wired { 0xC09B } else { 0xC547 },
+                SensorKind::Native,
+                "Logitech PRO X SUPERLIGHT 2 (simulated onboard)",
+                None,
+                vec![800],
+            ),
             _ => (
                 Brand::Pulsar,
                 ProtocolKind::Compx17,
@@ -829,6 +916,13 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
             (Brand::Scyrox, ProtocolKind::Scyrox64) => 0x395A,
             (Brand::Scyrox, _) => 0x3554,
             (Brand::Wlmouse, _) => 0x36A7,
+            (Brand::Lamzu, ProtocolKind::Compx17) => 0x3554,
+            (Brand::Lamzu, _) => 0x37B0,
+            (Brand::Zowie, _) => 0x04A5,
+            (Brand::Mchose, _) if pid == 0x1020 => 0x5253,
+            (Brand::Mchose, _) => 0x3837,
+            (Brand::Razer, _) => 0x1532,
+            (Brand::Logitech, _) => 0x046D,
         },
         pid,
         default_name: name,
@@ -848,6 +942,9 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         (ProtocolKind::Wlmouse | ProtocolKind::Wlmouse4k, _) => {
             crate::registry::wlmouse_max_polling_hz(pid, spec.connection)
         }
+        (ProtocolKind::Lamzu | ProtocolKind::Mchose, false) => 8000,
+        (ProtocolKind::Lamzu | ProtocolKind::Mchose, true) => 1000,
+        (ProtocolKind::Razer | ProtocolKind::Logitech | ProtocolKind::Zowie, _) => 1000,
     };
     let lod_multi = (protocol == ProtocolKind::Wlmouse).then_some(sensor == SensorKind::Wlmouse50k);
     let wl_dpi_max = (protocol == ProtocolKind::Wlmouse).then_some(match sensor {
@@ -888,22 +985,86 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         }
         _ => (None, None, false),
     };
+    let mchose_blob = (protocol == ProtocolKind::Mchose && pid == 0x1020).then(|| {
+        let mut b = [0u8; 64];
+        b[1] = 0x21;
+        b[2] = 0x21;
+        b[4..6].copy_from_slice(&400u16.to_le_bytes());
+        b[6..8].copy_from_slice(&800u16.to_le_bytes());
+        b[8..10].copy_from_slice(&1600u16.to_le_bytes());
+        b[10..12].copy_from_slice(&3200u16.to_le_bytes());
+        b[16] = 4;
+        b[17] = 0x11;
+        b[18] = 4;
+        b[19] = 5;
+        b
+    });
+    let logi_onboard = matches!(
+        sensor_arg.map(|s| s.to_ascii_lowercase()).as_deref(),
+        Some("logitech_onboard" | "logi_onboard")
+    );
     let info = DriverInfo {
         detected_model: Some(name),
-        active_dpi: Some(800),
-        active_dpi_stage: Some(2),
-        dpi_stages: Some(stages),
-        polling_rate_hz: Some(default_polling),
-        lod_mm: Some(if sensor == SensorKind::Wlmouse26k {
-            1.0
+        active_dpi: if stages.is_empty() { None } else { Some(800) },
+        active_dpi_stage: if stages.is_empty() {
+            None
         } else {
-            0.7
-        }),
-        sleep_secs: Some(30),
-        debounce_ms: Some(4),
-        motion_sync: Some(false),
-        angle_snapping: Some(false),
-        ripple_control: Some(false),
+            Some(if stages.len() >= 2 { 2 } else { 1 })
+        },
+        dpi_stages: if stages.is_empty() {
+            None
+        } else {
+            Some(stages)
+        },
+        polling_rate_hz: if protocol == ProtocolKind::Zowie {
+            None
+        } else {
+            Some(default_polling)
+        },
+        lod_mm: if matches!(
+            protocol,
+            ProtocolKind::Zowie | ProtocolKind::Razer | ProtocolKind::Logitech
+        ) {
+            None
+        } else {
+            Some(
+                if sensor == SensorKind::Wlmouse26k || sensor == SensorKind::Lamzu3395 {
+                    1.0
+                } else {
+                    0.7
+                },
+            )
+        },
+        sleep_secs: if matches!(protocol, ProtocolKind::Zowie | ProtocolKind::Logitech) {
+            None
+        } else if protocol == ProtocolKind::Razer || protocol == ProtocolKind::Mchose {
+            Some(300)
+        } else {
+            Some(30)
+        },
+        debounce_ms: if matches!(
+            protocol,
+            ProtocolKind::Zowie | ProtocolKind::Razer | ProtocolKind::Logitech
+        ) {
+            None
+        } else {
+            Some(4)
+        },
+        motion_sync: (!matches!(
+            protocol,
+            ProtocolKind::Zowie | ProtocolKind::Razer | ProtocolKind::Logitech
+        ))
+        .then_some(false),
+        angle_snapping: (!matches!(
+            protocol,
+            ProtocolKind::Zowie | ProtocolKind::Razer | ProtocolKind::Logitech
+        ))
+        .then_some(false),
+        ripple_control: (!matches!(
+            protocol,
+            ProtocolKind::Zowie | ProtocolKind::Razer | ProtocolKind::Logitech
+        ))
+        .then_some(false),
         sensor_mode,
         turbo_20k,
         atk_perf_marker_ok,
@@ -920,6 +1081,17 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         ),
         wlmouse_lod_multi: lod_multi,
         wlmouse_dpi_max: wl_dpi_max,
+        mchose_config_blob: mchose_blob,
+        razer_tid: (protocol == ProtocolKind::Razer).then_some(0x1F),
+        logi_onboard_locked: logi_onboard,
+        logi_dpi_min: (protocol == ProtocolKind::Logitech).then_some(100),
+        logi_dpi_max: (protocol == ProtocolKind::Logitech).then_some(32_000),
+        logi_dpi_step: (protocol == ProtocolKind::Logitech).then_some(50),
+        logi_report_rates: if protocol == ProtocolKind::Logitech {
+            vec![125, 250, 500, 1000]
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     };
     (spec, info)
@@ -958,18 +1130,28 @@ fn run_set_dry_run(args: &[String], lang: Lang) -> ExitCode {
                 .unwrap_or(1)
         });
         let mut live: Option<(DeviceSpec, DriverInfo)> = None;
-        for c in colls {
+        let mut seen = Vec::new();
+        for c in &colls {
             let Some(resolved) = resolve_device(c.vid, c.pid, &custom) else {
                 continue;
             };
-            if !collection_matches(&c, &resolved.spec) {
+            if !collection_matches(c, &resolved.spec) {
                 continue;
             }
-            if let Ok(bat) = read_battery(&c, &resolved.spec)
-                && bat.online
-                && let Ok(di) = read_driver_info(&c, &resolved.spec)
-            {
-                live = Some((resolved.spec, di));
+            let dk = collection_dedup_key(c, &resolved.spec);
+            if seen.iter().any(|k| k == &dk) {
+                continue;
+            }
+            seen.push(dk);
+            for slot in poll_endpoint_devices(c, &colls, &resolved.spec, true) {
+                if matches!(slot.battery, Ok(ref b) if b.online)
+                    && let Some((di, _)) = slot.driver
+                {
+                    live = Some((resolved.spec, di));
+                    break;
+                }
+            }
+            if live.is_some() {
                 break;
             }
         }
@@ -1087,24 +1269,34 @@ fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
             .map(|r| collection_priority(c, &r.spec))
             .unwrap_or(1)
     });
-    let mut target: Option<(HidCollection, DeviceSpec, DriverInfo)> = None;
-    for c in colls {
+    let mut target: Option<(HidCollection, DeviceSpec, u8, DriverInfo)> = None;
+    let mut seen_dedup = Vec::new();
+    for c in &colls {
         let Some(resolved) = resolve_device(c.vid, c.pid, &custom) else {
             continue;
         };
-        if !collection_matches(&c, &resolved.spec) {
+        if !collection_matches(c, &resolved.spec) {
             continue;
         }
-        if let Ok(bat) = read_battery(&c, &resolved.spec)
-            && bat.online
-            && let Ok(di) = read_driver_info(&c, &resolved.spec)
-        {
-            target = Some((c, resolved.spec, di));
+        let dk = collection_dedup_key(c, &resolved.spec);
+        if seen_dedup.iter().any(|k| k == &dk) {
+            continue;
+        }
+        seen_dedup.push(dk);
+        for slot in poll_endpoint_devices(c, &colls, &resolved.spec, true) {
+            if matches!(slot.battery, Ok(ref b) if b.online)
+                && let Some((di, _)) = slot.driver
+            {
+                target = Some((c.clone(), resolved.spec, slot.device_index, di));
+                break;
+            }
+        }
+        if target.is_some() {
             break;
         }
     }
 
-    let Some((coll, spec, mut info)) = target else {
+    let Some((coll, spec, device_index, mut info)) = target else {
         eoutln!("--verify-write: no online whitelisted mouse detected.");
         return ExitCode::FAILURE;
     };
@@ -1133,7 +1325,7 @@ fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
         };
         outln!();
         outln!("  -> Writing `{tok}` ({param:?})...");
-        match write_param_with_trace(&coll, &spec, &info, param) {
+        match write_param_with_trace_slot(&coll, &colls, &spec, device_index, &info, param) {
             Ok(report) => {
                 outln!("     Plan     : {}", report.planned.summary);
                 for (idx, step) in report.steps.iter().enumerate() {
@@ -1392,5 +1584,35 @@ mod tests {
             )
             .is_err()
         );
+
+        // 6. Five new mainstream brands dry-run verification:
+        // LAMZU Aurora Inca 8K (writable) & LAMZU 3554 1K (1000 Hz ceiling)
+        let (spec_lamzu, info_lamzu) = synthetic_dry_run_profile(Some("lamzu"), false);
+        assert!(plan_write(&spec_lamzu, &info_lamzu, WriteParam::PollingRateHz(4000)).is_ok());
+        let (spec_l3554, info_l3554) = synthetic_dry_run_profile(Some("lamzu3554"), false);
+        assert!(plan_write(&spec_l3554, &info_l3554, WriteParam::PollingRateHz(1000)).is_ok());
+        assert!(plan_write(&spec_l3554, &info_l3554, WriteParam::PollingRateHz(4000)).is_err());
+
+        // ZOWIE DW 4K -> driverless read-only rejects all writes
+        let (spec_zw, info_zw) = synthetic_dry_run_profile(Some("zowie"), false);
+        assert!(plan_write(&spec_zw, &info_zw, WriteParam::PollingRateHz(1000)).is_err());
+
+        // MCHOSE L7 Ultra (writable) vs MCHOSE G3 V2 (strictly isolated read-only)
+        let (spec_mch, info_mch) = synthetic_dry_run_profile(Some("mchose"), false);
+        assert!(plan_write(&spec_mch, &info_mch, WriteParam::PollingRateHz(4000)).is_ok());
+        let (spec_g3, info_g3) = synthetic_dry_run_profile(Some("mchose_g3"), false);
+        assert!(plan_write(&spec_g3, &info_g3, WriteParam::PollingRateHz(1000)).is_err());
+
+        // Razer DeathAdder V3 Pro: verified 500 Hz OK, unverified 4000 Hz rejected
+        let (spec_rz, info_rz) = synthetic_dry_run_profile(Some("razer"), false);
+        let rz_plan = plan_write(&spec_rz, &info_rz, WriteParam::PollingRateHz(500)).unwrap();
+        assert_eq!(rz_plan.frames[0].as_slice().len(), 91);
+        assert!(plan_write(&spec_rz, &info_rz, WriteParam::PollingRateHz(4000)).is_err());
+
+        // Logitech Host session (writable) vs Onboard 0x8100 mode (strictly locked read-only)
+        let (spec_lg, info_lg) = synthetic_dry_run_profile(Some("logitech"), false);
+        assert!(plan_write(&spec_lg, &info_lg, WriteParam::PollingRateHz(500)).is_ok());
+        let (spec_lgo, info_lgo) = synthetic_dry_run_profile(Some("logitech_onboard"), false);
+        assert!(plan_write(&spec_lgo, &info_lgo, WriteParam::PollingRateHz(500)).is_err());
     }
 }
