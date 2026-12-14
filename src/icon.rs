@@ -113,6 +113,41 @@ pub const fn brand_accent_color(brand: Brand, brand_slot: usize, light_taskbar: 
         (Brand::Logitech, false, false) => Rgb::new(0x00, 0xB8, 0xFC),
         (Brand::Logitech, true, true) => Rgb::new(0x02, 0x77, 0xBD),
         (Brand::Logitech, true, false) => Rgb::new(0x40, 0xC4, 0xFF),
+
+        (Brand::Vgn, false, true) => Rgb::new(0x00, 0x79, 0x6B),
+        (Brand::Vgn, false, false) => Rgb::new(0x26, 0xA6, 0x9A),
+        (Brand::Vgn, true, true) => Rgb::new(0x00, 0x69, 0x5C),
+        (Brand::Vgn, true, false) => Rgb::new(0x80, 0xCB, 0xC4),
+
+        (Brand::Finalmouse, false, true) => Rgb::new(0xAD, 0x14, 0x57),
+        (Brand::Finalmouse, false, false) => Rgb::new(0xF0, 0x62, 0x92),
+        (Brand::Finalmouse, true, true) => Rgb::new(0x6A, 0x1B, 0x9A),
+        (Brand::Finalmouse, true, false) => Rgb::new(0xBA, 0x68, 0xC8),
+
+        (Brand::Rapoo, false, true) => Rgb::new(0x15, 0x65, 0xC0),
+        (Brand::Rapoo, false, false) => Rgb::new(0x64, 0xB5, 0xF6),
+        (Brand::Rapoo, true, true) => Rgb::new(0x28, 0x35, 0x93),
+        (Brand::Rapoo, true, false) => Rgb::new(0x79, 0x86, 0xCB),
+
+        (Brand::AsusRog, false, true) => Rgb::new(0xC6, 0x28, 0x28),
+        (Brand::AsusRog, false, false) => Rgb::new(0xFF, 0x52, 0x52),
+        (Brand::AsusRog, true, true) => Rgb::new(0xAD, 0x14, 0x57),
+        (Brand::AsusRog, true, false) => Rgb::new(0xFF, 0x40, 0x81),
+
+        (Brand::EndgameGear, false, true) => Rgb::new(0x37, 0x47, 0x4F),
+        (Brand::EndgameGear, false, false) => Rgb::new(0x90, 0xA4, 0xAE),
+        (Brand::EndgameGear, true, true) => Rgb::new(0x45, 0x5A, 0x64),
+        (Brand::EndgameGear, true, false) => Rgb::new(0xB0, 0xBE, 0xC5),
+
+        (Brand::Vaxee, false, true) => Rgb::new(0xEF, 0x6C, 0x00),
+        (Brand::Vaxee, false, false) => Rgb::new(0xFF, 0xAB, 0x40),
+        (Brand::Vaxee, true, true) => Rgb::new(0xE6, 0x51, 0x00),
+        (Brand::Vaxee, true, false) => Rgb::new(0xFF, 0xD1, 0x80),
+
+        (Brand::Ninjutso, false, true) => Rgb::new(0x6A, 0x1B, 0x9A),
+        (Brand::Ninjutso, false, false) => Rgb::new(0xCE, 0x93, 0xD8),
+        (Brand::Ninjutso, true, true) => Rgb::new(0x4A, 0x14, 0x8C),
+        (Brand::Ninjutso, true, false) => Rgb::new(0xEA, 0x80, 0xFC),
     }
 }
 

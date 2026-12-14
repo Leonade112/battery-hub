@@ -20,9 +20,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes,
-    HidD_GetFeature, HidD_GetHidGuid, HidD_GetManufacturerString, HidD_GetPreparsedData,
-    HidD_GetProductString, HidD_SetFeature, HidD_SetOutputReport, HidP_GetCaps,
-    PHIDP_PREPARSED_DATA,
+    HidD_GetFeature, HidD_GetHidGuid, HidD_GetInputReport, HidD_GetManufacturerString,
+    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidD_SetOutputReport,
+    HidP_GetCaps, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE,
@@ -568,6 +568,28 @@ impl HidHandle {
             Ok(buf)
         } else {
             Err(HidError::FeatureFailed(unsafe { GetLastError().0 }))
+        }
+    }
+
+    /// Reads an Input report via control-pipe `GET_REPORT(Input)` (`HidD_GetInputReport`),
+    /// padded to the collection's `input_len` (`out[0]` = Report ID). Required by Rapoo `0xBA`.
+    pub fn get_input_report(&self, report_id: u8) -> Result<Vec<u8>, HidError> {
+        if self.input_len == 0 {
+            return Err(HidError::InvalidReportLength);
+        }
+        let mut buf = vec![0u8; self.input_len];
+        buf[0] = report_id;
+        let ok = unsafe {
+            HidD_GetInputReport(
+                self.handle,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+            )
+        };
+        if ok {
+            Ok(buf)
+        } else {
+            Err(HidError::ReadFailed(unsafe { GetLastError().0 }))
         }
     }
 }

@@ -899,6 +899,87 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
                 None,
                 vec![800],
             ),
+            "vgn" | "vxe" | "vgn_f2" => (
+                Brand::Vgn,
+                ProtocolKind::Compx17,
+                if wired { 0xFB57 } else { 0xFB56 },
+                SensorKind::Vgn3395,
+                "VGN Dragonfly F2 Master+ (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "finalmouse" | "ulx" => (
+                Brand::Finalmouse,
+                ProtocolKind::Finalmouse,
+                if wired { 0x0102 } else { 0x0100 },
+                SensorKind::Native,
+                "Finalmouse UltralightX (simulated)",
+                None,
+                vec![800],
+            ),
+            "rapoo" | "vt9" => (
+                Brand::Rapoo,
+                ProtocolKind::Rapoo,
+                if wired { 0x4405 } else { 0x1205 },
+                SensorKind::Native,
+                "Rapoo VT9 Pro (simulated read-only)",
+                None,
+                vec![800, 1600],
+            ),
+            "asus" | "rog" | "harpe" => (
+                Brand::AsusRog,
+                ProtocolKind::AsusRog,
+                if wired { 0x1B63 } else { 0x1B65 },
+                SensorKind::Native,
+                "ROG Harpe Ace Mini (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "egg_we" | "op1we" => (
+                Brand::EndgameGear,
+                ProtocolKind::EndgameGear,
+                if wired { 0x1962 } else { 0x1961 },
+                SensorKind::Native,
+                "Endgame Gear OP1we (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "egg_4k" | "op1w" => (
+                Brand::EndgameGear,
+                ProtocolKind::EndgameGear,
+                0x1970,
+                SensorKind::Native,
+                "Endgame Gear OP1w 4k v2 (simulated read-only)",
+                None,
+                vec![],
+            ),
+            "vaxee" | "vaxee_v2" | "vaxee_v3" => (
+                Brand::Vaxee,
+                ProtocolKind::Vaxee,
+                if wired { 0x1014 } else { 0x2002 },
+                SensorKind::Native,
+                "VAXEE NP-01S V3 Wireless (simulated)",
+                None,
+                vec![400, 800, 1600, 3200],
+            ),
+            "vaxee_gen1" => (
+                Brand::Vaxee,
+                ProtocolKind::Vaxee,
+                0x1003,
+                SensorKind::Native,
+                "VAXEE XE Wireless (simulated driverless)",
+                None,
+                vec![],
+            ),
+            "ninjutso" | "sora" => (
+                Brand::Ninjutso,
+                ProtocolKind::Ninjutso,
+                if wired { 0xAE11 } else { 0xAE1C },
+                SensorKind::Native,
+                "Ninjutso Sora V2 (simulated read-only)",
+                None,
+                vec![],
+            ),
             _ => (
                 Brand::Pulsar,
                 ProtocolKind::Compx17,
@@ -923,6 +1004,13 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
             (Brand::Mchose, _) => 0x3837,
             (Brand::Razer, _) => 0x1532,
             (Brand::Logitech, _) => 0x046D,
+            (Brand::Vgn, _) => 0x3554,
+            (Brand::Finalmouse, _) => 0x361D,
+            (Brand::Rapoo, _) => 0x24AE,
+            (Brand::AsusRog, _) => 0x0B05,
+            (Brand::EndgameGear, _) => 0x3367,
+            (Brand::Vaxee, _) => 0x3057,
+            (Brand::Ninjutso, _) => 0x1915,
         },
         pid,
         default_name: name,
@@ -945,6 +1033,11 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         (ProtocolKind::Lamzu | ProtocolKind::Mchose, false) => 8000,
         (ProtocolKind::Lamzu | ProtocolKind::Mchose, true) => 1000,
         (ProtocolKind::Razer | ProtocolKind::Logitech | ProtocolKind::Zowie, _) => 1000,
+        (ProtocolKind::Finalmouse, _) => 8000,
+        (ProtocolKind::Rapoo, _) => 4000,
+        (ProtocolKind::AsusRog | ProtocolKind::EndgameGear | ProtocolKind::Ninjutso, _) => 1000,
+        (ProtocolKind::Vaxee, false) => 4000,
+        (ProtocolKind::Vaxee, true) => 1000,
     };
     let lod_multi = (protocol == ProtocolKind::Wlmouse).then_some(sensor == SensorKind::Wlmouse50k);
     let wl_dpi_max = (protocol == ProtocolKind::Wlmouse).then_some(match sensor {
@@ -1092,6 +1185,20 @@ fn synthetic_dry_run_profile(sensor_arg: Option<&str>, wired: bool) -> (DeviceSp
         } else {
             Vec::new()
         },
+        asus_dpi_colors: (protocol == ProtocolKind::AsusRog).then_some([
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+        ]),
+        asus_power_tail: (protocol == ProtocolKind::AsusRog).then_some([20, 1, 0]),
+        egg_is_gen1_we: protocol == ProtocolKind::EndgameGear && pid != 0x1970,
+        vaxee_mouse_pid: (protocol == ProtocolKind::Vaxee).then_some(if pid == 0x2002 {
+            0x1014
+        } else {
+            pid
+        }),
+        vaxee_perf_mode: (protocol == ProtocolKind::Vaxee).then_some(true),
         ..Default::default()
     };
     (spec, info)

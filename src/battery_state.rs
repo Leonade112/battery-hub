@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::registry::{
-    Brand, ConnectionMode, ProtocolKind, VID_ATK, VID_COMPX, VID_LAMZU_37B0, VID_LAMZU_373E,
-    VID_LOGITECH, VID_MCHOSE_41E4, VID_MCHOSE_3837, VID_MCHOSE_5253, VID_MCHOSE_A5, VID_PULSAR,
-    VID_RAZER, VID_SCYROX_V2, VID_WLMOUSE, VID_ZOWIE, wlmouse_canonical_pid,
+    Brand, ConnectionMode, ProtocolKind, VID_ASUS_ROG, VID_ATK, VID_COMPX, VID_ENDGAME_GEAR,
+    VID_FINALMOUSE, VID_LAMZU_37B0, VID_LAMZU_373E, VID_LOGITECH, VID_MCHOSE_41E4, VID_MCHOSE_3837,
+    VID_MCHOSE_5253, VID_MCHOSE_A5, VID_NINJUTSO_093A, VID_NINJUTSO_1915, VID_PULSAR, VID_RAPOO,
+    VID_RAZER, VID_SCYROX_V2, VID_VAXEE, VID_VGN_391D, VID_WLMOUSE, VID_ZOWIE,
+    wlmouse_canonical_pid,
 };
 
 /// Disconnect / gap threshold after which cached baseline resets (30 minutes).
@@ -118,6 +120,32 @@ fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
                     || lower.contains("g pro")
                     || lower.contains("g502")
             }
+            Brand::Vgn => lower.contains("vgn") || lower.contains("vxe") || lower.contains("mad r"),
+            Brand::Finalmouse => {
+                lower.contains("finalmouse")
+                    || lower.contains("ultralightx")
+                    || lower.contains("starlight")
+            }
+            Brand::Rapoo => {
+                lower.contains("rapoo") || lower.contains("vt9") || lower.contains("vt3")
+            }
+            Brand::AsusRog => {
+                lower.contains("rog")
+                    || lower.contains("asus")
+                    || lower.contains("harpe")
+                    || lower.contains("keris")
+                    || lower.contains("gladius")
+            }
+            Brand::EndgameGear => {
+                lower.contains("endgame") || lower.contains("op1") || lower.contains("xm2")
+            }
+            Brand::Vaxee => {
+                lower.contains("vaxee")
+                    || lower.contains("np-01")
+                    || lower.contains("outset")
+                    || lower.contains("xe v2")
+            }
+            Brand::Ninjutso => lower.contains("ninjutso") || lower.contains("sora"),
         };
         if hit {
             return true;
@@ -146,6 +174,20 @@ fn cache_entry_matches_brand(entry: &CachedBattery, brand: Brand) -> bool {
         }
         Brand::Razer => k.starts_with(&format!("{VID_RAZER:04x}_")),
         Brand::Logitech => k.starts_with("logi_") || k.starts_with(&format!("{VID_LOGITECH:04x}_")),
+        Brand::Vgn => {
+            k.starts_with(&format!("{VID_VGN_391D:04x}_"))
+                || k.starts_with(&format!("{VID_COMPX:04x}_"))
+                || k.starts_with(&format!("{VID_ATK:04x}_"))
+        }
+        Brand::Finalmouse => k.starts_with(&format!("{VID_FINALMOUSE:04x}_")),
+        Brand::Rapoo => k.starts_with(&format!("{VID_RAPOO:04x}_")),
+        Brand::AsusRog => k.starts_with(&format!("{VID_ASUS_ROG:04x}_")),
+        Brand::EndgameGear => k.starts_with(&format!("{VID_ENDGAME_GEAR:04x}_")),
+        Brand::Vaxee => k.starts_with(&format!("{VID_VAXEE:04x}_")),
+        Brand::Ninjutso => {
+            k.starts_with(&format!("{VID_NINJUTSO_1915:04x}_"))
+                || k.starts_with(&format!("{VID_NINJUTSO_093A:04x}_"))
+        }
     }
 }
 
@@ -292,14 +334,21 @@ pub fn resolve_target_percent(
             }
             voltage_percent.or(raw_percent)
         }
-        ProtocolKind::Zowie | ProtocolKind::Logitech => raw_percent.or(voltage_percent),
+        ProtocolKind::Zowie | ProtocolKind::Logitech | ProtocolKind::Finalmouse => {
+            raw_percent.or(voltage_percent)
+        }
         ProtocolKind::Scyrox64
         | ProtocolKind::Nordic54
         | ProtocolKind::Wlmouse
         | ProtocolKind::Wlmouse4k
         | ProtocolKind::Lamzu
         | ProtocolKind::Mchose
-        | ProtocolKind::Razer => raw_percent,
+        | ProtocolKind::Razer
+        | ProtocolKind::Rapoo
+        | ProtocolKind::AsusRog
+        | ProtocolKind::EndgameGear
+        | ProtocolKind::Vaxee
+        | ProtocolKind::Ninjutso => raw_percent,
     }
 }
 

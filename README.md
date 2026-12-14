@@ -7,7 +7,7 @@
 <p>
   <a href="https://github.com/Leonade112/battery-hub/releases"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10/11"></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/Binary-~698%20KB-2EA043?style=flat-square" alt="Binary Size ~698 KB">
+  <img src="https://img.shields.io/badge/Binary-~780%20KB-2EA043?style=flat-square" alt="Binary Size ~780 KB">
   <img src="https://img.shields.io/badge/RAM-~1.5--2.3%20MB-0E8A16?style=flat-square" alt="RAM ~1.5-2.3 MB">
   <img src="https://img.shields.io/badge/UI-Pure%20Win32%20%C2%B7%20Zero%20WebView-5319E7?style=flat-square" alt="Pure Win32 Zero WebView">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT"></a>
@@ -37,12 +37,12 @@
 
 | 维度 | BatteryHub | 传统官方桌面驱动（Electron / WebView / 多服务套件） |
 | :--- | :--- | :--- |
-| **程序体积** | 单文件绿色便携 **~698 KB**（仅依赖 `windows` crate） | 安装包与运行库通常 **200 MB ~ 1.5 GB+** |
+| **程序体积** | 单文件绿色便携 **~780 KB**（仅依赖 `windows` crate） | 安装包与运行库通常 **200 MB ~ 1.5 GB+** |
 | **常驻内存** | 实测约 **1.5 ~ 2.3 MB**，Flyout 关闭即 `DestroyWindow` 全回收 | 常驻 **150 MB ~ 600 MB+** |
 | **后台进程 / 线程** | 单进程、**零常驻后台线程**（按需短命线程读写） | 多守护服务 + 浏览器内核子进程常驻 |
 | **休眠鼠标续航** | 空闲 ≥ 3 分钟自动跳过 HID；后台仅最小电量包，**绝不唤醒休眠鼠标** | 高频心跳/灯效同步易反复唤醒鼠标耗电 |
 | **官网网页驱动兼容** | **短生命周期 HID 句柄**，即用即关，零通道抢占 | 常驻独占接口，导致网页驱动无法连接或互相冲突 |
-| **跨品牌多鼠标体验** | 单一挂件同屏监控 **9 大品牌**多只无线鼠标，统一交互与缓存 | 每换一个品牌就得多装一套开机自启全家桶 |
+| **跨品牌多鼠标体验** | 单一挂件同屏监控 **16 大品牌**多只无线鼠标，统一交互与缓存 | 每换一个品牌就得多装一套开机自启全家桶 |
 
 ---
 
@@ -68,7 +68,7 @@
 
 内置编译期静态白名单（零堆内存驻留），自动忽略普通有线键鼠；**所有状态严格对应当前源码实现，绝不虚标**：
 
-> 图例：`✅ 完整读写` 已核实写字节并支持回读校验 · `👁️ 只读电量监控` 仅安全读取电量/状态 · `🔒 板载受限只读` 板载模式下锁定只读不切 Host
+> 图例：`✅ 完整读写` 已核实写字节并支持回读校验 · `👁️ 只读电量监控` 仅安全读取电量/状态 · `➖ 硬件无驱` 纯无驱硬件只读 · `🔒 板载受限只读` 板载模式下锁定只读不切 Host
 
 | 品牌 / 系列 | 覆盖代表型号 | VID / 协议 ID | 当前支持状态与安全边界 |
 | :--- | :--- | :--- | :--- |
@@ -77,10 +77,17 @@
 | **ATK** | F1 V2 系列、F1 Ultimate / Extreme / Ultra Max、A9 Ultimate、Zero、F1 V3 | `373B` (`compx17` / `nordic54`) | ✅ **已验证型号读写** / 👁️ **未知子型号只读**：覆盖 CompX 17B 与 nRF54L15 BITMOUSE 64B (`0x72`)；保留各档原 RGB，未验证型号自动只读兜底 |
 | **WLmouse（万灵）** | Beast X 8K / Mini / Pro / Max / Mini Pro / V2、Beast G、Miao、Sword X、Strider、Ying、Huan / Huan M、1K 接收器、Beast X 4K | `36A7` (`wlmouse` / `wlmouse4k`) | ✅ **主流全系读写** / 👁️ **初代 Beast X 4K 只读**：`FFFF` + `64/65B` 严格隔离 512B 屏幕通道；`0x8C` 区分 30K/50K、V2/Huan M 原生 `1 DPI` + 11 档 `LODMulti` + 20K 联动、`0x97` 临时 DPI 只读锁 |
 | **LAMZU（兰族）** | Atlantis / Maya / Thorn (`3554`)；Maya X、Inca 8K、Paro Aurora、Tachi、Aurora 1K/8K 接收器 (`373E` / `37B0`) | `3554` (`compx17`)<br>`373E`・`37B0` (`lamzu`) | ✅ **已验证款读写**（`3554` / Maya X / Inca 8K / 共享接收器）/ 👁️ **其余未验证 `37B0` 款只读**：`373E` 严格仅匹配兰族白名单 PID（绝不误认非兰族 OEM），排除 DFU 引导模式，1K 接收器封顶 1000 Hz |
-| **BenQ ZOWIE（卓威）** | EC-CW (`8005`/`8006`)、U2 (`8008`)、DW 4K 接收器 (`800A`) | `04A5` (`zowie`) | 👁️ **只读电量监控（无驱硬件）**：DW/U2 双通道 (`0xFF03`/`0xFF04`) 与 EC-CW 毫伏电压读取，接入放电曲线与平滑缓存，Flyout 标注“无驱硬件” |
+| **BenQ ZOWIE（卓威）** | EC-CW (`8005`/`8006`)、U2 (`8008`)、DW 4K 接收器 (`800A`) | `04A5` (`zowie`) | ➖ **硬件无驱（只读电量）**：DW/U2 双通道 (`0xFF03`/`0xFF04`) 与 EC-CW 毫伏电压读取，接入放电曲线与平滑缓存，Flyout 标注“无驱硬件” |
 | **MCHOSE（迈从）** | L7 / M7 / A7 / K7 Ultra (`5253`/`3837`/`41E4`)；A5 Gen1 (`2023`)；A7/K7/L7/M7 V2/V3 (`3837` M HUB)；G3 V2 (`3837:4245`/`418C`) | `5253`・`3837`・`41E4`・`2023` (`mchose`) | ✅ **L7/M7/A7/K7 取反通道读写** / 👁️ **A5 Gen1・M HUB V3+・G3 V2 严格只读隔离**：强制拦截未充电 `0%` 离线假读数为休眠态；G3 V2 彻底隔离，绝不下发跨分支写包 |
 | **Razer（雷蛇）** | Viper V2/V3 Pro、Viper V3 HyperSpeed、DeathAdder V3/V4 Pro、Basilisk V3 Pro、Naga V2 Pro、Orochi V2、Cobra Pro 等 | `1532` (`razer`) | ✅ **已验证款读写**（DPI / 休眠 / 仅限 `125/500/1000 Hz`）/ 👁️ **其余款与 HyperPolling 8K 只读**：91B Feature + 字节 88 XOR CRC，单接口防扇出（`MI_00` 优先、兼容新款 `MI_03` 如 DeathAdder V4 Pro），`0x01` 忙重试与 `0x04`/0% 休眠保护 |
 | **Logitech（罗技）** | Lightspeed / Logi Bolt / Unifying 接收器（1..6 多槽位）及 G Pro X Superlight 1/2、G502 X 等直连 USB 模式 | `046D` (`logitech`) | 🔒 **板载受限只读** / ✅ **Host 会话可写**：自动配对 `0xFF00:1/2` (7B/20B) 与过滤键盘；优先 `0x0003` UnitID 生成跨有线/无线统一键并保活休眠槽位；电量 `0x1004 → 0x1001 → 0x1000` 回退；**检测到 `0x8100` 板载内存模式时绝不自动切 Host，锁定只读并提示** |
+| **VGN / VXE** | VXE R1 / Pro / Max / SE+、VGN Dragonfly F1 / F1 SE / F1 4K、VXE MAD R、VGN F2 / Y2 系列 | `3554`・`373B`・`391D` (`compx17` / `nordic54`) | ✅ **已验证 CompX 款读写** / 👁️ **`391D` 与 NK `Nordic54` 款只读**：零新协议复用 CompX17/Nordic54；`F503`/`F58E`/`1085`/`FB50`/`104D` 等 1K 接收器严格封顶 1000 Hz |
+| **Finalmouse** | UltralightX (`0100`/`0102`)、Starlight X (`0300`/`0301`/`0310`/`0311`) | `361D` (`finalmouse`) | ✅ **ULX 读写**（DPI 1 步进 / 回报率 500–8000 Hz / MotionSync / LOD）/ 👁️ **Starlight X 只读**：`mV` 电压经 xpanel 曲线接入防虚高平滑缓存，支持 `0x0100` 接收器兼管插线充电通道与 64/65B 报告适配 |
+| **Rapoo（雷柏）** | VT9 Pro / 4K / Air / V2、VT3 / Pro / Max / V2 / VT3SE、VT7 / Max、VT1 / VT0 / MT760 等 | `24AE` (`rapoo`) | 👁️ **只读电量/状态监控**：4 子分支严格隔离（`0xBA` 配置读取 + `0x2A` Feature、`BB B0` 7B 与 `0x07` 19B 被动推送 `≤160ms` 短超时防阻塞、VT3SE 触发查询）；严格拦截 `0%` 及 VT7 `1%` 占位假读数 |
+| **ASUS ROG / TUF** | Harpe Ace Mini / Aim Lab / Extreme、Harpe II Ace (`1AD0`)、Gladius III Aimpoint、Keris II、OMNI 一拖多接收器 (`1ACE`)、Chakram 等 | `0B05` (`asus_rog`) | ✅ **已验证常规款读写**（Harpe Ace Mini / Aim Lab / Gladius III Aimpoint，DPI 保留 RGB + 回报率 ≤1000 Hz + `50 03` 保存回读）/ 👁️ **SpeedNova 8K (`1AD0`) 与老款 25% 阶梯款只读**：OMNI 接收器自动过滤同接收器 ROG 键盘 |
+| **Endgame Gear** | 一代 WE 系列（XM2we / OP1we）；二代 4K 系列（OP1w 4K / XM2w 4K V1 & V2 共用 `1970` 接收器） | `3367` (`endgame_gear`) | ✅ **一代 WE 读写**（`FF02:0002` `0x08`/`0x07` EEPROM：DPI / 回报率 / LOD）/ 👁️ **二代 4K 接收器只读**：严格按 Collection 特征隔离共享 PID `1970`，休眠状态 (`0x08`/`0x11`) 绝不发 `0x0F` 唤醒鼠标 |
+| **VAXEE** | 一代无驱（XE / NP-01S / Outset AX / NP-01 / XE-S / E1）；二代 WebHID（NP-01S V2·V3 / XE V2 / NP-01(S) Ergo） | `3057` (`vaxee`) | ➖ **一代 (`≤1010`) 硬件无驱只读** / ✅ **二代 WebHID (`1011..1015`) 读写**：`0xA5` 电量/充电/真实 PID 跨有线无线统一键；二代开放已核实的 DPI / 回报率 / LOD / 去抖写入与回读校验 |
+| **Ninjutso（忍者）** | Sora V2 (`1915` 1K/8K/有线)、Sora V3 (`093A:EB02/E010`)、TEN / TEN Air (`093A:EB01/E020/EA01`) | `1915`・`093A` (`ninjutso`) | 👁️ **只读电量监控**：严格 PID 白名单 + Collection 校验，绝不误认通用 `1915`/`093A` 公模鼠标；兼容混合 Feature 长度对齐、Sora V2 `0⇒100%` 及 8K 校验和 |
 
 ---
 
@@ -97,7 +104,7 @@
 <details>
 <summary><strong>📌 免编译外置扩展新设备（<code>custom_devices.txt</code>）</strong></summary>
 
-只要新鼠标或新批次接收器复用已支持协议（`compx17` | `scyrox64` | `nordic54` | `wlmouse` | `wlmouse4k` | `lamzu` | `zowie` | `mchose` | `razer` | `logitech`），或想自定义已有设备的名称与任务栏简称，**无需重新编译**：
+只要新鼠标或新批次接收器复用已支持协议（`compx17` | `scyrox64` | `nordic54` | `wlmouse` | `wlmouse4k` | `lamzu` | `zowie` | `mchose` | `razer` | `logitech` | `finalmouse` | `rapoo` | `asus_rog` | `endgame_gear` | `vaxee` | `ninjutso`），或想自定义已有设备的名称与任务栏简称，**无需重新编译**：
 
 1. 运行 `.\battery_hub.exe --probe` 查看设备的 `VID`、`PID` 与控制通道特征。
 2. 在 `battery_hub.exe` 同目录新建 UTF-8 纯文本文件 `custom_devices.txt`：
@@ -116,6 +123,12 @@
 3837,4999,mchose,MCHOSE Future,wireless,MCH
 1532,00F9,razer,Razer Future,wireless,Razer
 046D,C599,logitech,Logitech Receiver,wireless,Logi
+361D,0100,finalmouse,Finalmouse ULX,wireless,ULX
+24AE,1205,rapoo,Rapoo VT9 Pro,wireless,VT9
+0B05,1ACE,asus_rog,ROG OMNI Mouse,wireless,ROG
+3367,1970,endgame_gear,EGG 4K Mouse,wireless,OP1w
+3057,2002,vaxee,VAXEE V3,wireless,NP1V3
+1915,AE1C,ninjutso,Ninjutso Sora V2,wireless,SraV2
 
 # 覆盖内置设备的显示名称与任务栏简称：
 3710,5504,compx17,Pulsar TenZ 2.0 Mini,wireless,TenZ
@@ -137,11 +150,12 @@
 .\battery_hub.exe --once --raw
 
 # 写入演练模式（不真发给鼠标，仅打印完整 TX 报文与校验和）
-# 支持 --sensor 3955|x2h|scyrox3955|scyrox64|atk|nordic54|wlmouse|wlmouse_v2|lamzu|zowie|mchose|razer|logitech|logitech_onboard
+# 支持 --sensor 3955|x2h|scyrox3955|scyrox64|atk|nordic54|wlmouse|wlmouse_v2|lamzu|zowie|mchose|razer|logitech|logitech_onboard|vgn|finalmouse|rapoo|asus|egg_we|egg_4k|vaxee|vaxee_gen1|ninjutso
 .\battery_hub.exe --set-dry-run --sensor scyrox64 dpi=783 polling=4000 lod=1.2
 .\battery_hub.exe --set-dry-run --sensor wlmouse_v2 dpi=783 polling=8000 turbo=on
-.\battery_hub.exe --set-dry-run --sensor razer polling=500 sleep=300
-.\battery_hub.exe --set-dry-run --sensor logitech dpi=1600 polling=500
+.\battery_hub.exe --set-dry-run --sensor finalmouse dpi=1600 polling=4000 lod=1.0
+.\battery_hub.exe --set-dry-run --sensor asus dpi=1600 polling=1000
+.\battery_hub.exe --set-dry-run --sensor vaxee dpi=1600 polling=4000 debounce=2
 
 # 真机写入诊断模式：执行单次写入并逐帧打印 TX/RX ACK 耗时与硬件回读确认
 .\battery_hub.exe --verify-write stage=2
@@ -159,12 +173,12 @@
 环境要求：Windows 10/11、Rust 稳定版（Edition 2024）、MSVC Build Tools 与 Windows 10/11 SDK（含 `rc.exe`，由 `build.rs` 自动编译嵌入 `assets/app.rc` 中的图标、PerMonitorV2 清单与版权信息）。
 
 ```powershell
-# 格式化校验、零告警 Clippy 静态检查与全部 77 项单元测试
+# 格式化校验、零告警 Clippy 静态检查与全部 84 项单元测试
 cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-# 编译极致瘦身 Release 版本（opt-level = "z" + LTO + strip，单文件产物约 698 KB）
+# 编译极致瘦身 Release 版本（opt-level = "z" + LTO + strip，单文件产物约 780 KB）
 cargo build --release --locked
 ```
 

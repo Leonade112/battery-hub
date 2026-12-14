@@ -4,13 +4,19 @@
 //!
 //! Each call opens a short-lived Win32 HID handle and immediately closes it before returning.
 
+pub mod asus_rog;
 pub mod compx17;
+pub mod endgame_gear;
+pub mod finalmouse;
 pub mod lamzu;
 pub mod logitech;
 pub mod mchose;
+pub mod ninjutso;
 pub mod nordic54;
+pub mod rapoo;
 pub mod razer;
 pub mod scyrox64;
+pub mod vaxee;
 pub mod wlmouse;
 pub mod zowie;
 
@@ -267,6 +273,18 @@ pub struct DriverInfo {
     pub logi_dpi_step: Option<u32>,
     /// Logitech supported polling rates decoded from `0x8060` / `0x8061`.
     pub logi_report_rates: Vec<u16>,
+    /// ASUS ROG OMNI paired mouse PID (resolved from `col01` pair list).
+    pub asus_omni_mouse_pid: Option<u16>,
+    /// ASUS ROG 4-stage DPI indicator RGB colors preserved on DPI writes (`12 04 03`).
+    pub asus_dpi_colors: Option<[[u8; 3]; 4]>,
+    /// ASUS ROG power page tail `[warning, battery_type, full_charge_effect]` preserved on sleep writes.
+    pub asus_power_tail: Option<[u8; 3]>,
+    /// True when Endgame Gear collection matched Gen 1 WE (`FF02:0002`); false for Gen 2 4K (`0xA1`).
+    pub egg_is_gen1_we: bool,
+    /// VAXEE actual mouse PID (`cmd 0x0A` on receiver, or direct USB PID) gating Gen 1 vs Gen 2.
+    pub vaxee_mouse_pid: Option<u16>,
+    /// VAXEE performance tracking mode flag (gates >1000 Hz polling writes).
+    pub vaxee_perf_mode: Option<bool>,
 }
 
 /// High-level read-only banner notice displayed in the Flyout card when a device cannot be written.
@@ -473,6 +491,12 @@ pub fn collection_matches(coll: &HidCollection, spec: &DeviceSpec) -> bool {
                     || (coll.usage == 0x0001 && coll.output_len >= 7 && coll.input_len >= 7)))
                 || (coll.usage_page == 0xFF43 && coll.output_len >= 20 && coll.input_len >= 20)
         }
+        ProtocolKind::Finalmouse => finalmouse::collection_matches(coll, spec),
+        ProtocolKind::Rapoo => rapoo::collection_matches(coll, spec),
+        ProtocolKind::AsusRog => asus_rog::collection_matches(coll, spec),
+        ProtocolKind::EndgameGear => endgame_gear::collection_matches(coll, spec),
+        ProtocolKind::Vaxee => vaxee::collection_matches(coll, spec),
+        ProtocolKind::Ninjutso => ninjutso::collection_matches(coll, spec),
     }
 }
 
@@ -508,6 +532,8 @@ pub const fn collection_priority(coll: &HidCollection, spec: &DeviceSpec) -> u8 
                 1
             }
         }
+        ProtocolKind::Rapoo => rapoo::collection_priority(coll),
+        ProtocolKind::EndgameGear => endgame_gear::collection_priority(coll),
         _ => 0,
     }
 }
@@ -527,6 +553,19 @@ pub fn collection_dedup_key(coll: &HidCollection, spec: &DeviceSpec) -> String {
         ),
         ProtocolKind::Zowie => format!(
             "zowie:{:04x}:{:04x}:{}",
+            coll.vid,
+            coll.pid,
+            coll.physical_sibling_key()
+        ),
+        ProtocolKind::Rapoo => format!("rapoo:{:04x}:{:04x}", coll.vid, coll.pid),
+        ProtocolKind::AsusRog => format!(
+            "asus:{:04x}:{:04x}:{}",
+            coll.vid,
+            coll.pid,
+            coll.physical_sibling_key()
+        ),
+        ProtocolKind::EndgameGear => format!(
+            "egg:{:04x}:{:04x}:{}",
             coll.vid,
             coll.pid,
             coll.physical_sibling_key()
@@ -551,6 +590,33 @@ pub fn poll_endpoint_devices(
     match spec.protocol {
         ProtocolKind::Logitech => {
             logitech::poll_endpoint_devices(coll, all_colls, spec, fetch_driver)
+        }
+        ProtocolKind::Rapoo => rapoo::poll_endpoint_devices(coll, all_colls, spec, fetch_driver),
+        ProtocolKind::AsusRog => {
+            asus_rog::poll_endpoint_devices(coll, all_colls, spec, fetch_driver)
+        }
+        ProtocolKind::EndgameGear => {
+            endgame_gear::poll_endpoint_devices(coll, all_colls, spec, fetch_driver)
+        }
+        ProtocolKind::Vaxee => vaxee::poll_endpoint_devices(coll, spec, fetch_driver),
+        ProtocolKind::Ninjutso => ninjutso::poll_endpoint_devices(coll, spec, fetch_driver),
+        ProtocolKind::Finalmouse => {
+            let battery = finalmouse::read_battery(coll, spec);
+            let driver = if fetch_driver && matches!(battery, Ok(ref b) if b.online) {
+                finalmouse::read_driver_info(coll, spec).ok().map(|info| {
+                    let caps = finalmouse::write_capabilities(spec, &info);
+                    (info, caps)
+                })
+            } else {
+                None
+            };
+            vec![PolledSlot {
+                device_index: 0xFF,
+                canonical_key: Some(finalmouse::canonical_key_for_pid(spec.pid)),
+                dynamic_name: None,
+                battery,
+                driver,
+            }]
         }
         ProtocolKind::Zowie => {
             let battery = zowie::read_battery(coll, all_colls, spec);
@@ -608,6 +674,12 @@ pub fn read_battery(coll: &HidCollection, spec: &DeviceSpec) -> Result<BatteryIn
         ProtocolKind::Logitech => Err(ProtocolError::Unsupported(
             "use poll_endpoint_devices for Logitech HID++",
         )),
+        ProtocolKind::Finalmouse => finalmouse::read_battery(coll, spec),
+        ProtocolKind::Rapoo => rapoo::read_battery(coll, spec),
+        ProtocolKind::AsusRog => asus_rog::read_battery(coll, spec),
+        ProtocolKind::EndgameGear => endgame_gear::read_battery(coll, spec),
+        ProtocolKind::Vaxee => vaxee::read_battery(coll, spec),
+        ProtocolKind::Ninjutso => ninjutso::read_battery(coll, spec),
     }
 }
 
@@ -630,6 +702,12 @@ pub fn read_driver_info(
         ProtocolKind::Logitech => Err(ProtocolError::Unsupported(
             "use poll_endpoint_devices for Logitech HID++",
         )),
+        ProtocolKind::Finalmouse => finalmouse::read_driver_info(coll, spec),
+        ProtocolKind::Rapoo => rapoo::read_driver_info(coll, spec),
+        ProtocolKind::AsusRog => asus_rog::read_driver_info(coll, spec),
+        ProtocolKind::EndgameGear => endgame_gear::read_driver_info(coll, spec),
+        ProtocolKind::Vaxee => vaxee::read_driver_info(coll, spec),
+        ProtocolKind::Ninjutso => Ok(DriverInfo::default()),
     }
 }
 
@@ -645,6 +723,11 @@ pub fn align_dpi_for_device(protocol: ProtocolKind, sensor: SensorKind, dpi: u32
         ProtocolKind::Mchose => mchose::align_dpi(dpi),
         ProtocolKind::Razer => razer::align_dpi(dpi),
         ProtocolKind::Logitech => logitech::align_dpi(dpi),
+        ProtocolKind::Finalmouse => finalmouse::align_dpi(dpi),
+        ProtocolKind::Rapoo | ProtocolKind::Ninjutso => dpi,
+        ProtocolKind::AsusRog => asus_rog::align_dpi(dpi),
+        ProtocolKind::EndgameGear => endgame_gear::align_dpi(dpi),
+        ProtocolKind::Vaxee => vaxee::align_dpi(dpi),
     }
 }
 
@@ -668,6 +751,11 @@ pub fn step_dpi_for_device(
         ProtocolKind::Mchose => mchose::step_dpi_by(current, delta),
         ProtocolKind::Razer => razer::step_dpi_by(current, delta),
         ProtocolKind::Logitech => logitech::step_dpi_by(current, delta),
+        ProtocolKind::Finalmouse => finalmouse::step_dpi_by(current, delta),
+        ProtocolKind::Rapoo | ProtocolKind::Ninjutso => current,
+        ProtocolKind::AsusRog => asus_rog::step_dpi_by(current, delta),
+        ProtocolKind::EndgameGear => endgame_gear::step_dpi_by(current, delta),
+        ProtocolKind::Vaxee => vaxee::step_dpi_by(current, delta),
     }
 }
 
@@ -688,6 +776,12 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
         ProtocolKind::Mchose => mchose::write_capabilities(spec, info),
         ProtocolKind::Razer => razer::write_capabilities(spec, info),
         ProtocolKind::Logitech => logitech::write_capabilities(spec, info),
+        ProtocolKind::Finalmouse => finalmouse::write_capabilities(spec, info),
+        ProtocolKind::Rapoo => rapoo::write_capabilities(spec, info),
+        ProtocolKind::AsusRog => asus_rog::write_capabilities(spec, info),
+        ProtocolKind::EndgameGear => endgame_gear::write_capabilities(spec, info),
+        ProtocolKind::Vaxee => vaxee::write_capabilities(spec, info),
+        ProtocolKind::Ninjutso => ninjutso::write_capabilities(spec, info),
     }
 }
 
@@ -712,6 +806,16 @@ pub fn plan_write(
         ProtocolKind::Mchose => mchose::plan_write(spec, info, param),
         ProtocolKind::Razer => razer::plan_write(spec, info, param),
         ProtocolKind::Logitech => logitech::plan_write(spec, info, param),
+        ProtocolKind::Finalmouse => finalmouse::plan_write(spec, info, param),
+        ProtocolKind::Rapoo => Err(ProtocolError::Unsupported(
+            "Rapoo devices are read-only in this release",
+        )),
+        ProtocolKind::AsusRog => asus_rog::plan_write(spec, info, param),
+        ProtocolKind::EndgameGear => endgame_gear::plan_write(spec, info, param),
+        ProtocolKind::Vaxee => vaxee::plan_write(spec, info, param),
+        ProtocolKind::Ninjutso => Err(ProtocolError::Unsupported(
+            "Ninjutso devices are read-only in this release",
+        )),
     }
 }
 
@@ -748,6 +852,20 @@ pub fn write_param_and_readback_slot(
             info,
             param,
         ),
+        ProtocolKind::Finalmouse => finalmouse::write_param_and_readback(coll, spec, info, param),
+        ProtocolKind::Rapoo => Err(ProtocolError::Unsupported(
+            "Rapoo devices are read-only in this release",
+        )),
+        ProtocolKind::AsusRog => {
+            asus_rog::write_param_and_readback(coll, all_colls, spec, info, param)
+        }
+        ProtocolKind::EndgameGear => {
+            endgame_gear::write_param_and_readback(coll, all_colls, spec, info, param)
+        }
+        ProtocolKind::Vaxee => vaxee::write_param_and_readback(coll, spec, info, param),
+        ProtocolKind::Ninjutso => Err(ProtocolError::Unsupported(
+            "Ninjutso devices are read-only in this release",
+        )),
     }
 }
 
@@ -777,5 +895,19 @@ pub fn write_param_with_trace_slot(
         ProtocolKind::Logitech => {
             logitech::write_param_with_trace_slot(coll, all_colls, spec, device_index, info, param)
         }
+        ProtocolKind::Finalmouse => finalmouse::write_param_with_trace(coll, spec, info, param),
+        ProtocolKind::Rapoo => Err(ProtocolError::Unsupported(
+            "Rapoo devices are read-only in this release",
+        )),
+        ProtocolKind::AsusRog => {
+            asus_rog::write_param_with_trace(coll, all_colls, spec, info, param)
+        }
+        ProtocolKind::EndgameGear => {
+            endgame_gear::write_param_with_trace(coll, all_colls, spec, info, param)
+        }
+        ProtocolKind::Vaxee => vaxee::write_param_with_trace(coll, spec, info, param),
+        ProtocolKind::Ninjutso => Err(ProtocolError::Unsupported(
+            "Ninjutso devices are read-only in this release",
+        )),
     }
 }

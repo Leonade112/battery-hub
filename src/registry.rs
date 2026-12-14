@@ -19,6 +19,14 @@ pub const VID_MCHOSE_5253: u16 = 0x5253;
 pub const VID_MCHOSE_41E4: u16 = 0x41E4;
 pub const VID_RAZER: u16 = 0x1532;
 pub const VID_LOGITECH: u16 = 0x046D;
+pub const VID_VGN_391D: u16 = 0x391D;
+pub const VID_FINALMOUSE: u16 = 0x361D;
+pub const VID_RAPOO: u16 = 0x24AE;
+pub const VID_ASUS_ROG: u16 = 0x0B05;
+pub const VID_ENDGAME_GEAR: u16 = 0x3367;
+pub const VID_VAXEE: u16 = 0x3057;
+pub const VID_NINJUTSO_1915: u16 = 0x1915;
+pub const VID_NINJUTSO_093A: u16 = 0x093A;
 
 /// Physical transport mode of a specific USB PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,10 +57,17 @@ pub enum Brand {
     Mchose,
     Razer,
     Logitech,
+    Vgn,
+    Finalmouse,
+    Rapoo,
+    AsusRog,
+    EndgameGear,
+    Vaxee,
+    Ninjutso,
 }
 
 impl Brand {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 16;
 
     pub const fn index(self) -> usize {
         match self {
@@ -65,6 +80,13 @@ impl Brand {
             Self::Mchose => 6,
             Self::Razer => 7,
             Self::Logitech => 8,
+            Self::Vgn => 9,
+            Self::Finalmouse => 10,
+            Self::Rapoo => 11,
+            Self::AsusRog => 12,
+            Self::EndgameGear => 13,
+            Self::Vaxee => 14,
+            Self::Ninjutso => 15,
         }
     }
 }
@@ -96,6 +118,18 @@ pub enum ProtocolKind {
     Razer,
     /// Logitech (`VID 0x046D`) HID++ 2.0 protocol (`0xFF00` 7B/20B & BLE `0xFF43`, multi-slot receiver + `0x8100` onboard guard).
     Logitech,
+    /// Finalmouse (`VID 0x361D`, `0xFF00`) ULX (mV curve + verified RW) & Starlight X (read-only).
+    Finalmouse,
+    /// Rapoo (`VID 0x24AE`) isolated 4-branch protocol (`0xBA` config RO, `BB B0` / `0x07` non-blocking passive RO, VT3SE RO).
+    Rapoo,
+    /// ASUS ROG / TUF (`VID 0x0B05`) 65B direct + OMNI (`1ACE` keyboard-filtered) + SpeedNova 8K (`1AD0` RO).
+    AsusRog,
+    /// Endgame Gear (`VID 0x3367`) collection-isolated Gen 1 WE (`FF02:0002` RW) vs Gen 2 4K (`FF01:0002` `0xA1` RO).
+    EndgameGear,
+    /// VAXEE (`VID 0x3057`, `FF05:0001` `0x0E`) Gen 1 driverless (`<= 0x1010` RO) vs Gen 2 WebHID (`0x1011..=0x1015` RW).
+    Vaxee,
+    /// Ninjutso (`1915` Sora V2 1K/8K & `093A` Sora V3 / TEN) strictly PID-whitelisted read-only protocol.
+    Ninjutso,
 }
 
 /// Sensor DPI and LOD encoding profile for CompX 17-byte flash layouts and WLmouse tiers.
@@ -113,6 +147,8 @@ pub enum SensorKind {
     Scyrox3950,
     /// Early LAMZU CompX (`3554`: Atlantis / Maya / Thorn): 4B 50-step DPI at `0x000C` (50..26000), LOD `1=1.0, 2=2.0 mm`.
     Lamzu3395,
+    /// VGN / VXE CompX (`3554` / `373B` / `391D`): 4B 50-step DPI at `0x000C` (50..26000), LOD `3=0.7, 1=1.0, 2=2.0 mm`.
+    Vgn3395,
     /// ATK PAW3950Ultra (F1 V2 Ultimate/Extreme/Leviatan): 4B DPI at `0x000C` (10..42000), LOD `(code+6)/10 mm`.
     AtkUltra,
     /// ATK PAW3395 / PAW3395Ultra (step 50): 4B DPI at `0x000C` (100..30000), LOD `(code+6)/10 mm`.
@@ -2343,6 +2379,1525 @@ pub const KNOWN_DEVICES: &[DeviceSpec] = &[
         ProtocolKind::Logitech,
         SensorKind::Native,
     ),
+    // =========================================================================
+    // 10. VGN / VXE (Reuses CompX17 `FF02:0002` & Nordic54 `FF05:0001`)
+    // 1K receivers (`F503/F58E/1085/FB50/104D`) enforce <=1000 Hz; unverified 391D / NK stay read-only.
+    // =========================================================================
+    entry(
+        VID_COMPX,
+        0xF58A,
+        "VXE Dragonfly R1",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF58C,
+        "VXE Dragonfly R1",
+        Brand::Vgn,
+        ConnectionMode::Wired,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF58E,
+        "VXE R1 SE+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_ATK,
+        0x1085,
+        "VXE R1 SE+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF58F,
+        "VXE R1 SE+",
+        Brand::Vgn,
+        ConnectionMode::Wired,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF503,
+        "VGN Dragonfly F1",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF505,
+        "VGN Dragonfly F1 4K",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF506,
+        "VGN Dragonfly F1",
+        Brand::Vgn,
+        ConnectionMode::Wired,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB50,
+        "VGN Dragonfly F1 SE",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_ATK,
+        0x104D,
+        "VXE MAD R (1K)",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_ATK,
+        0x1040,
+        "VXE MAD R",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_ATK,
+        0x103F,
+        "VXE MAD R",
+        Brand::Vgn,
+        ConnectionMode::Wired,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB56,
+        "VGN Dragonfly F2 Master+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB57,
+        "VGN Dragonfly F2 Master+",
+        Brand::Vgn,
+        ConnectionMode::Wired,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB49,
+        "VGN Dragonfly F2 Ultra+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB3E,
+        "VGN Y2 Ultra / F2 Pro Max",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB52,
+        "VGN Y2 Master",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB54,
+        "VGN Y2 Pro Max",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xF50B,
+        "VGN Wireless Mouse",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_COMPX,
+        0xFB58,
+        "VGN Wireless Mouse",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    // VGN 391D CompX receivers (kept read-only in compx17::write_capabilities until verified)
+    entry(
+        VID_VGN_391D,
+        0x102D,
+        "VGN Dragonfly F2 MasterGT",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1039,
+        "VGN Dragonfly 3 Mini SE+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1A05,
+        "VGN Wireless Mouse",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1A1A,
+        "VGN Dragonfly 3 MasterGT",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1A2F,
+        "VGN Y2 V2 MasterGT",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1A30,
+        "VGN Dragonfly F2 Turbo",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1A31,
+        "VGN Dragonfly F2 Turbo+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    entry(
+        VID_VGN_391D,
+        0x1A32,
+        "VGN Dragonfly F1 V2 SE+",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Compx17,
+        SensorKind::Vgn3395,
+    ),
+    // VXE R1 NK / SE+ Nordic54 NearLink receivers (read-only via nordic54 guard)
+    entry(
+        VID_ATK,
+        0x1216,
+        "VXE R1 NK / ATK Nano",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Nordic54,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ATK,
+        0x12DC,
+        "VXE R1 SE+ NK",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Nordic54,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ATK,
+        0x133F,
+        "VXE R1 SE+ 1K",
+        Brand::Vgn,
+        ConnectionMode::Wireless,
+        ProtocolKind::Nordic54,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 11. Finalmouse (`VID 0x361D`, `FF00`) — ULX (RW) & Starlight X (RO)
+    // =========================================================================
+    entry(
+        VID_FINALMOUSE,
+        0x0100,
+        "Finalmouse UltralightX",
+        Brand::Finalmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Finalmouse,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_FINALMOUSE,
+        0x0102,
+        "Finalmouse UltralightX",
+        Brand::Finalmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Finalmouse,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_FINALMOUSE,
+        0x0300,
+        "Finalmouse Starlight X",
+        Brand::Finalmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Finalmouse,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_FINALMOUSE,
+        0x0301,
+        "Finalmouse Starlight X",
+        Brand::Finalmouse,
+        ConnectionMode::Wireless,
+        ProtocolKind::Finalmouse,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_FINALMOUSE,
+        0x0310,
+        "Finalmouse Starlight X",
+        Brand::Finalmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Finalmouse,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_FINALMOUSE,
+        0x0311,
+        "Finalmouse Starlight X",
+        Brand::Finalmouse,
+        ConnectionMode::Wired,
+        ProtocolKind::Finalmouse,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 12. Rapoo (`VID 0x24AE`) — 4 isolated read-only branches (`0xBA`, `BB B0`, `0x07`, VT3SE)
+    // =========================================================================
+    entry(
+        VID_RAPOO,
+        0x1205,
+        "Rapoo VT9 Pro 4K",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4405,
+        "Rapoo VT9 Pro",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x185A,
+        "Rapoo VT9 Pro",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1200,
+        "Rapoo VT9 Air",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1211,
+        "Rapoo VT9 Pro",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1601,
+        "Rapoo VT9 Pro 4K",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1215,
+        "Rapoo VT3 Pro",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1233,
+        "Rapoo VT1 Pro Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1244,
+        "Rapoo VT3 Pro Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1235,
+        "Rapoo Wireless Mouse",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1870,
+        "Rapoo MT760",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x189F,
+        "Rapoo VT3SE",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1413,
+        "Rapoo VT7",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4613,
+        "Rapoo VT7",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1417,
+        "Rapoo VT3 Max Gen2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4617,
+        "Rapoo VT3 Max Gen2",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1412,
+        "Rapoo VT3",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4612,
+        "Rapoo VT3",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1416,
+        "Rapoo VT7 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4616,
+        "Rapoo VT7 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1410,
+        "Rapoo VT0",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4610,
+        "Rapoo VT0",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1420,
+        "Rapoo VT0 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4620,
+        "Rapoo VT0 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1415,
+        "Rapoo VT1",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4615,
+        "Rapoo VT1",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1444,
+        "Rapoo VT1 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4644,
+        "Rapoo VT1 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1411,
+        "Rapoo VT3S",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4611,
+        "Rapoo VT3S",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1421,
+        "Rapoo VT3S Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4621,
+        "Rapoo VT3S Max",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1414,
+        "Rapoo VT9",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4614,
+        "Rapoo VT9",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1418,
+        "Rapoo VT9 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4618,
+        "Rapoo VT9 Max",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1462,
+        "Rapoo VT3 V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4662,
+        "Rapoo VT3 V2",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1464,
+        "Rapoo VT3S V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4664,
+        "Rapoo VT3S V2",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1466,
+        "Rapoo VT9 V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4666,
+        "Rapoo VT9 V2",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x14A5,
+        "Rapoo VT3 Pro V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x46A5,
+        "Rapoo VT3 Pro V2",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x14A9,
+        "Rapoo VT9 Pro V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1B06,
+        "Rapoo VT3 Max V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x4B06,
+        "Rapoo VT3 Max V2",
+        Brand::Rapoo,
+        ConnectionMode::Wired,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1B0C,
+        "Rapoo VT3 Air Max V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1B20,
+        "Rapoo VT2 RT V2",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_RAPOO,
+        0x1214,
+        "Rapoo Wireless Mouse",
+        Brand::Rapoo,
+        ConnectionMode::Wireless,
+        ProtocolKind::Rapoo,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 13. ASUS ROG / TUF (`VID 0x0B05`) — Direct 65B, OMNI (`1ACE`), SpeedNova 8K (`1AD0`)
+    // =========================================================================
+    entry(
+        VID_ASUS_ROG,
+        0x1ACE,
+        "ASUS ROG OMNI Receiver",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1AD0,
+        "ROG Harpe II Ace",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1C69,
+        "ROG Harpe II Ace",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1B63,
+        "ROG Harpe Ace Mini",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1B65,
+        "ROG Harpe Ace Mini",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1B67,
+        "ROG Harpe Ace Extreme",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A94,
+        "ROG Harpe Ace Aim Lab Edition",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A92,
+        "ROG Harpe Ace Aim Lab Edition",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1B16,
+        "ROG Keris II Ace",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1C0C,
+        "ROG Keris II Origin",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1D4C,
+        "ROG Keris II Origin KJP",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A72,
+        "ROG Gladius III Aimpoint",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A70,
+        "ROG Gladius III Aimpoint",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1B0C,
+        "ROG Gladius III Eva 2",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1B0A,
+        "ROG Gladius III Eva 2",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x197F,
+        "ROG Gladius III Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x197D,
+        "ROG Gladius III Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A1A,
+        "ROG Chakram X",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A18,
+        "ROG Chakram X",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A68,
+        "ROG Keris Wireless Aimpoint",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A66,
+        "ROG Keris Wireless Aimpoint",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1979,
+        "ROG Spatha X",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1977,
+        "ROG Spatha X",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x19F4,
+        "TUF Gaming M4 Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A8D,
+        "TX Gaming Mouse",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1AF5,
+        "TX Gaming Mouse Mini",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1AF3,
+        "TX Gaming Mouse Mini",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1C57,
+        "TUF Gaming Mini Miku",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1C56,
+        "TUF Gaming Mini Miku",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    // Legacy 25%-step ROG wireless mice (read-only)
+    entry(
+        VID_ASUS_ROG,
+        0x18E5,
+        "ROG Chakram",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x18E3,
+        "ROG Chakram",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1960,
+        "ROG Keris Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x195E,
+        "ROG Keris Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A59,
+        "ROG Keris EVA Edition",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1A57,
+        "ROG Keris EVA Edition",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1908,
+        "ROG Pugio II",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1906,
+        "ROG Pugio II",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1949,
+        "ROG Strix Impact II Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wireless,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ASUS_ROG,
+        0x1947,
+        "ROG Strix Impact II Wireless",
+        Brand::AsusRog,
+        ConnectionMode::Wired,
+        ProtocolKind::AsusRog,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 14. Endgame Gear (`VID 0x3367`) — Collection-isolated Gen 1 WE (RW) vs Gen 2 4K (RO)
+    // =========================================================================
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1960,
+        "Endgame Gear XM2we",
+        Brand::EndgameGear,
+        ConnectionMode::Wireless,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1961,
+        "Endgame Gear OP1we",
+        Brand::EndgameGear,
+        ConnectionMode::Wireless,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1962,
+        "Endgame Gear OP1we",
+        Brand::EndgameGear,
+        ConnectionMode::Wired,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1970,
+        "Endgame Gear 4K / OP1we Receiver",
+        Brand::EndgameGear,
+        ConnectionMode::Wireless,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1968,
+        "Endgame Gear XM2w 4k",
+        Brand::EndgameGear,
+        ConnectionMode::Wired,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1972,
+        "Endgame Gear OP1w 4k",
+        Brand::EndgameGear,
+        ConnectionMode::Wired,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1982,
+        "Endgame Gear XM2w 4k v2",
+        Brand::EndgameGear,
+        ConnectionMode::Wired,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_ENDGAME_GEAR,
+        0x1984,
+        "Endgame Gear OP1w 4k v2",
+        Brand::EndgameGear,
+        ConnectionMode::Wired,
+        ProtocolKind::EndgameGear,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 15. VAXEE (`VID 0x3057`) — Gen 1 Driverless (RO) vs Gen 2 WebHID (RW)
+    // =========================================================================
+    entry(
+        VID_VAXEE,
+        0x0005,
+        "VAXEE Wireless Receiver",
+        Brand::Vaxee,
+        ConnectionMode::Wireless,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1001,
+        "VAXEE 1K Receiver",
+        Brand::Vaxee,
+        ConnectionMode::Wireless,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1002,
+        "VAXEE 4K Receiver",
+        Brand::Vaxee,
+        ConnectionMode::Wireless,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x2001,
+        "VAXEE 4K Receiver",
+        Brand::Vaxee,
+        ConnectionMode::Wireless,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x2002,
+        "VAXEE 8K Receiver",
+        Brand::Vaxee,
+        ConnectionMode::Wireless,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1003,
+        "VAXEE XE Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1004,
+        "VAXEE NP-01S Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1005,
+        "VAXEE Outset AX Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1006,
+        "VAXEE NP-01 Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1007,
+        "VAXEE XE-S Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1008,
+        "VAXEE XE-S-L Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1009,
+        "VAXEE x Ninjutso Sora",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1010,
+        "VAXEE E1 Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1011,
+        "VAXEE NP-01S V2 Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1012,
+        "VAXEE XE V2 Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1013,
+        "VAXEE NP-01S Ergo Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1014,
+        "VAXEE NP-01S V3 Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_VAXEE,
+        0x1015,
+        "VAXEE NP-01 Ergo Wireless",
+        Brand::Vaxee,
+        ConnectionMode::Wired,
+        ProtocolKind::Vaxee,
+        SensorKind::Native,
+    ),
+    // =========================================================================
+    // 16. Ninjutso (`1915` Sora V2 & `093A` Sora V3 / TEN) — Strict PID Whitelist (RO)
+    // =========================================================================
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE1C,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wireless,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE11,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE12,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE13,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE14,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE15,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE16,
+        "Ninjutso Sora V2",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE8A,
+        "Ninjutso Sora V2 8K",
+        Brand::Ninjutso,
+        ConnectionMode::Wireless,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_1915,
+        0xAE8C,
+        "Ninjutso Sora V2 8K",
+        Brand::Ninjutso,
+        ConnectionMode::Wireless,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_093A,
+        0xEB02,
+        "Ninjutso Sora V3",
+        Brand::Ninjutso,
+        ConnectionMode::Wireless,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_093A,
+        0xE010,
+        "Ninjutso Sora V3",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_093A,
+        0xEB01,
+        "Ninjutso TEN / TEN Air",
+        Brand::Ninjutso,
+        ConnectionMode::Wireless,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_093A,
+        0xE020,
+        "Ninjutso TEN / TEN Air",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
+    entry(
+        VID_NINJUTSO_093A,
+        0xEA01,
+        "Ninjutso TEN / TEN Air",
+        Brand::Ninjutso,
+        ConnectionMode::Wired,
+        ProtocolKind::Ninjutso,
+        SensorKind::Native,
+    ),
 ];
 
 /// Looks up a static device descriptor by `(VID, PID)` with zero heap allocation.
@@ -2375,6 +3930,14 @@ pub const fn is_known_mouse_vendor(vid: u16) -> bool {
             | VID_MCHOSE_41E4
             | VID_RAZER
             | VID_LOGITECH
+            | VID_VGN_391D
+            | VID_FINALMOUSE
+            | VID_RAPOO
+            | VID_ASUS_ROG
+            | VID_ENDGAME_GEAR
+            | VID_VAXEE
+            | VID_NINJUTSO_1915
+            | VID_NINJUTSO_093A
     )
 }
 
@@ -2394,7 +3957,14 @@ pub const fn refine_compx_identity(
         | Brand::Zowie
         | Brand::Mchose
         | Brand::Razer
-        | Brand::Logitech => None,
+        | Brand::Logitech
+        | Brand::Vgn
+        | Brand::Finalmouse
+        | Brand::Rapoo
+        | Brand::AsusRog
+        | Brand::EndgameGear
+        | Brand::Vaxee
+        | Brand::Ninjutso => None,
     }
 }
 
@@ -2666,6 +4236,12 @@ fn parse_protocol_id(raw: &str) -> Option<ProtocolKind> {
         "mchose" => Some(ProtocolKind::Mchose),
         "razer" => Some(ProtocolKind::Razer),
         "logitech" | "logi" | "hidpp" => Some(ProtocolKind::Logitech),
+        "finalmouse" | "fm" | "ulx" => Some(ProtocolKind::Finalmouse),
+        "rapoo" => Some(ProtocolKind::Rapoo),
+        "asus" | "asus_rog" | "rog" => Some(ProtocolKind::AsusRog),
+        "endgame" | "endgame_gear" | "egg" => Some(ProtocolKind::EndgameGear),
+        "vaxee" => Some(ProtocolKind::Vaxee),
+        "ninjutso" | "sora" => Some(ProtocolKind::Ninjutso),
         _ => None,
     }
 }
@@ -2681,6 +4257,13 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
         VID_MCHOSE_A5 | VID_MCHOSE_3837 | VID_MCHOSE_5253 | VID_MCHOSE_41E4 => Brand::Mchose,
         VID_RAZER => Brand::Razer,
         VID_LOGITECH => Brand::Logitech,
+        VID_VGN_391D => Brand::Vgn,
+        VID_FINALMOUSE => Brand::Finalmouse,
+        VID_RAPOO => Brand::Rapoo,
+        VID_ASUS_ROG => Brand::AsusRog,
+        VID_ENDGAME_GEAR => Brand::EndgameGear,
+        VID_VAXEE => Brand::Vaxee,
+        VID_NINJUTSO_1915 | VID_NINJUTSO_093A => Brand::Ninjutso,
         _ => match protocol {
             ProtocolKind::Scyrox64 => Brand::Scyrox,
             ProtocolKind::Nordic54 => Brand::Atk,
@@ -2691,6 +4274,12 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
             ProtocolKind::Mchose => Brand::Mchose,
             ProtocolKind::Razer => Brand::Razer,
             ProtocolKind::Logitech => Brand::Logitech,
+            ProtocolKind::Finalmouse => Brand::Finalmouse,
+            ProtocolKind::Rapoo => Brand::Rapoo,
+            ProtocolKind::AsusRog => Brand::AsusRog,
+            ProtocolKind::EndgameGear => Brand::EndgameGear,
+            ProtocolKind::Vaxee => Brand::Vaxee,
+            ProtocolKind::Ninjutso => Brand::Ninjutso,
         },
     };
     let sensor = match protocol {
@@ -2699,8 +4288,18 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
             Brand::Atk => SensorKind::AtkUltra,
             Brand::Scyrox => SensorKind::Scyrox3955,
             Brand::Lamzu => SensorKind::Lamzu3395,
+            Brand::Vgn => SensorKind::Vgn3395,
             Brand::Wlmouse => SensorKind::Wlmouse30k,
-            Brand::Zowie | Brand::Mchose | Brand::Razer | Brand::Logitech => SensorKind::Native,
+            Brand::Zowie
+            | Brand::Mchose
+            | Brand::Razer
+            | Brand::Logitech
+            | Brand::Finalmouse
+            | Brand::Rapoo
+            | Brand::AsusRog
+            | Brand::EndgameGear
+            | Brand::Vaxee
+            | Brand::Ninjutso => SensorKind::Native,
         },
         ProtocolKind::Wlmouse => SensorKind::Wlmouse30k,
         ProtocolKind::Wlmouse4k => SensorKind::Wlmouse26k,
@@ -2710,7 +4309,13 @@ fn infer_brand_and_sensor(vid: u16, protocol: ProtocolKind) -> (Brand, SensorKin
         | ProtocolKind::Zowie
         | ProtocolKind::Mchose
         | ProtocolKind::Razer
-        | ProtocolKind::Logitech => SensorKind::Native,
+        | ProtocolKind::Logitech
+        | ProtocolKind::Finalmouse
+        | ProtocolKind::Rapoo
+        | ProtocolKind::AsusRog
+        | ProtocolKind::EndgameGear
+        | ProtocolKind::Vaxee
+        | ProtocolKind::Ninjutso => SensorKind::Native,
     };
     (brand, sensor)
 }
@@ -2992,6 +4597,92 @@ pub fn short_taskbar_name(display_name: &str, custom_short: Option<&str>) -> Str
         Some("G903")
     } else if lower.contains("mx master") {
         Some("MXM")
+    } else if lower.contains("mad r") {
+        Some("MadR")
+    } else if lower.contains("vxe") && lower.contains("r1") {
+        Some("R1")
+    } else if lower.contains("vgn") && lower.contains("f2") {
+        Some("F2")
+    } else if lower.contains("vgn") && lower.contains("y2") {
+        Some("Y2")
+    } else if lower.contains("vgn") && lower.contains("f1") {
+        Some("VGNF1")
+    } else if lower.contains("vgn") || lower.contains("vxe") {
+        Some("VGN")
+    } else if lower.contains("ultralightx") || lower.contains("ulx") {
+        Some("ULX")
+    } else if lower.contains("starlight") {
+        Some("SLX")
+    } else if lower.contains("finalmouse") {
+        Some("FM")
+    } else if lower.contains("vt9") {
+        Some("VT9")
+    } else if lower.contains("vt7") {
+        Some("VT7")
+    } else if lower.contains("vt3s") {
+        Some("VT3S")
+    } else if lower.contains("vt3") {
+        Some("VT3")
+    } else if lower.contains("vt1") {
+        Some("VT1")
+    } else if lower.contains("mt760") {
+        Some("MT760")
+    } else if lower.contains("harpe ii") {
+        Some("Hrp2")
+    } else if lower.contains("harpe") && lower.contains("mini") {
+        Some("HrpM")
+    } else if lower.contains("harpe") {
+        Some("Harpe")
+    } else if lower.contains("keris ii") {
+        Some("Krs2")
+    } else if lower.contains("keris") {
+        Some("Keris")
+    } else if lower.contains("gladius") {
+        Some("Glad3")
+    } else if lower.contains("chakram") {
+        Some("Chak")
+    } else if lower.contains("rog") || lower.contains("asus") {
+        Some("ROG")
+    } else if lower.contains("op1w") {
+        Some("OP1w")
+    } else if lower.contains("op1we") {
+        Some("OP1we")
+    } else if lower.contains("xm2w") {
+        Some("XM2w")
+    } else if lower.contains("xm2we") {
+        Some("XM2we")
+    } else if lower.contains("endgame") {
+        Some("EGG")
+    } else if lower.contains("np-01s v3") {
+        Some("NP1V3")
+    } else if lower.contains("np-01s v2") {
+        Some("NP1V2")
+    } else if lower.contains("np-01s") {
+        Some("NP01S")
+    } else if lower.contains("np-01") {
+        Some("NP01")
+    } else if lower.contains("xe v2") {
+        Some("XEv2")
+    } else if lower.contains("xe-s") {
+        Some("XE-S")
+    } else if lower.contains("outset") || lower.contains("vaxee") && lower.contains("ax") {
+        Some("AX")
+    } else if lower.contains("vaxee") && lower.contains("e1") {
+        Some("E1")
+    } else if lower.contains("vaxee") {
+        Some("Vaxee")
+    } else if lower.contains("sora v3") {
+        Some("SraV3")
+    } else if lower.contains("sora v2") {
+        Some("SraV2")
+    } else if lower.contains("sora") {
+        Some("Sora")
+    } else if lower.contains("ninjutso") && lower.contains("ten") {
+        Some("TEN")
+    } else if lower.contains("ninjutso") {
+        Some("Ninja")
+    } else if lower.contains("rapoo") {
+        Some("Rapoo")
     } else if lower.contains("logitech") {
         Some("Logi")
     } else if lower.contains("pulsar") {
@@ -3017,6 +4708,15 @@ pub fn short_taskbar_name(display_name: &str, custom_short: Option<&str>) -> Str
         .or_else(|| display_name.trim().strip_prefix("MCHOSE "))
         .or_else(|| display_name.trim().strip_prefix("Razer "))
         .or_else(|| display_name.trim().strip_prefix("Logitech "))
+        .or_else(|| display_name.trim().strip_prefix("VGN "))
+        .or_else(|| display_name.trim().strip_prefix("VXE "))
+        .or_else(|| display_name.trim().strip_prefix("Finalmouse "))
+        .or_else(|| display_name.trim().strip_prefix("Rapoo "))
+        .or_else(|| display_name.trim().strip_prefix("ASUS "))
+        .or_else(|| display_name.trim().strip_prefix("ROG "))
+        .or_else(|| display_name.trim().strip_prefix("Endgame Gear "))
+        .or_else(|| display_name.trim().strip_prefix("VAXEE "))
+        .or_else(|| display_name.trim().strip_prefix("Ninjutso "))
         .unwrap_or(display_name.trim());
     let compact: String = stripped
         .chars()
@@ -3057,6 +4757,21 @@ pub fn tray_device_tag(display_name: &str, custom_short: Option<&str>) -> [char;
         "Ying" => ['Y', 'I'],
         "HuanM" => ['H', 'M'],
         "Huan" => ['H', 'U'],
+        "VGNF1" => ['V', '1'],
+        "MadR" => ['M', 'R'],
+        "ULX" => ['U', 'X'],
+        "SLX" => ['S', 'X'],
+        "Hrp2" => ['H', '2'],
+        "HrpM" => ['H', 'M'],
+        "OP1w" => ['O', '1'],
+        "OP1we" => ['O', 'E'],
+        "XM2w" => ['X', '2'],
+        "XM2we" => ['X', 'E'],
+        "NP1V3" => ['N', '3'],
+        "NP1V2" => ['N', '2'],
+        "SraV2" => ['S', '2'],
+        "SraV3" => ['S', '3'],
+        "TEN" => ['T', 'N'],
         _ => {
             let mut chars = short
                 .chars()
@@ -3242,5 +4957,34 @@ mod tests {
         assert_eq!(extra_list[2].protocol, ProtocolKind::Mchose);
         assert_eq!(extra_list[3].protocol, ProtocolKind::Razer);
         assert_eq!(extra_list[4].protocol, ProtocolKind::Logitech);
+
+        // Batch 7 brands: custom protocol IDs, short taskbar names, and 1K / read-only routing
+        let batch7 = "361D,0100,finalmouse,Finalmouse ULX,wireless,ULX\n\
+                      24AE,1205,rapoo,Rapoo VT9 Pro,wireless,VT9\n\
+                      0B05,1ACE,asus_rog,ROG OMNI,wireless,ROG\n\
+                      3367,1970,endgame_gear,EGG 4K,wireless,OP1w\n\
+                      3057,2002,vaxee,VAXEE V3,wireless,NP1V3\n\
+                      1915,AE1C,ninjutso,Ninjutso Sora V2,wireless,Sora2\n";
+        let b7_list = parse_custom_devices_str(batch7);
+        assert_eq!(b7_list.len(), 6);
+        assert_eq!(b7_list[0].protocol, ProtocolKind::Finalmouse);
+        assert_eq!(b7_list[1].protocol, ProtocolKind::Rapoo);
+        assert_eq!(b7_list[2].protocol, ProtocolKind::AsusRog);
+        assert_eq!(b7_list[3].protocol, ProtocolKind::EndgameGear);
+        assert_eq!(b7_list[4].protocol, ProtocolKind::Vaxee);
+        assert_eq!(b7_list[5].protocol, ProtocolKind::Ninjutso);
+
+        assert_eq!(lookup_device(0x3554, 0xFB56).unwrap().brand, Brand::Vgn);
+        assert_eq!(lookup_device(0x373B, 0x104D).unwrap().brand, Brand::Vgn);
+        assert_eq!(short_taskbar_name("VXE MAD R", None), "MadR");
+        assert_eq!(short_taskbar_name("Finalmouse UltralightX", None), "ULX");
+        assert_eq!(short_taskbar_name("Rapoo VT9 Pro 4K", None), "VT9");
+        assert_eq!(short_taskbar_name("ROG Harpe II Ace", None), "Hrp2");
+        assert_eq!(short_taskbar_name("Endgame Gear OP1w 4k v2", None), "OP1w");
+        assert_eq!(
+            short_taskbar_name("VAXEE NP-01S V3 Wireless", None),
+            "NP1V3"
+        );
+        assert_eq!(short_taskbar_name("Ninjutso Sora V2", None), "SraV2");
     }
 }

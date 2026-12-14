@@ -249,7 +249,7 @@ pub const fn dpi_limits(sensor: SensorKind) -> (u32, u32, u32) {
         // 4-byte `0x000C` physical 50-DPI registers
         SensorKind::Pulsar3950 => (50, 32_000, 50), // 50 (<=30k), 100 (>30k)
         SensorKind::Scyrox3950 => (50, 30_000, 50),
-        SensorKind::Lamzu3395 => (50, 26_000, 50),
+        SensorKind::Lamzu3395 | SensorKind::Vgn3395 => (50, 26_000, 50),
         SensorKind::AtkStep50 => (100, 30_000, 50),
         SensorKind::Wlmouse26k
         | SensorKind::Wlmouse30k
@@ -301,9 +301,10 @@ pub fn align_dpi(sensor: SensorKind, dpi: u32) -> u32 {
                 (30_100 + (((clamped - 30_100) + 50) / 100) * 100).min(max_dpi)
             }
         }
-        SensorKind::Scyrox3950 | SensorKind::Lamzu3395 | SensorKind::AtkStep50 => {
-            ((clamped + 25) / 50 * 50).clamp(min_dpi, max_dpi)
-        }
+        SensorKind::Scyrox3950
+        | SensorKind::Lamzu3395
+        | SensorKind::Vgn3395
+        | SensorKind::AtkStep50 => ((clamped + 25) / 50 * 50).clamp(min_dpi, max_dpi),
         SensorKind::Wlmouse26k
         | SensorKind::Wlmouse30k
         | SensorKind::Wlmouse50k
@@ -435,6 +436,7 @@ pub fn encode_dpi_stage(sensor: SensorKind, dpi: u32) -> Option<Vec<u8>> {
         SensorKind::Pulsar3950
         | SensorKind::Scyrox3950
         | SensorKind::Lamzu3395
+        | SensorKind::Vgn3395
         | SensorKind::AtkStep50 => {
             let (raw, dpi_ex) = if aligned <= 30_000 {
                 (aligned / 50 - 1, 0x00u8)
@@ -512,6 +514,7 @@ pub fn decode_dpi_stage(sensor: SensorKind, data: &[u8]) -> Option<u32> {
         SensorKind::Pulsar3950
         | SensorKind::Scyrox3950
         | SensorKind::Lamzu3395
+        | SensorKind::Vgn3395
         | SensorKind::AtkStep50 => {
             if data.len() < 4 {
                 return None;
@@ -541,7 +544,10 @@ pub fn decode_dpi_stage(sensor: SensorKind, data: &[u8]) -> Option<u32> {
 /// Decodes lift-off distance (LOD) code byte into millimetres for the given sensor.
 pub fn decode_lod_mm(sensor: SensorKind, code: u8) -> Option<f32> {
     match sensor {
-        SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => match code {
+        SensorKind::PulsarX1
+        | SensorKind::Pulsar3950
+        | SensorKind::Scyrox3950
+        | SensorKind::Vgn3395 => match code {
             0x03 => Some(0.7),
             0x01 => Some(1.0),
             0x02 => Some(2.0),
@@ -580,7 +586,10 @@ pub fn decode_lod_mm(sensor: SensorKind, code: u8) -> Option<f32> {
 /// Encodes lift-off distance in tenths of mm (e.g. `7` = `0.7 mm`) into sensor register code.
 pub fn encode_lod_tenths(sensor: SensorKind, tenths_mm: u8) -> Option<u8> {
     match sensor {
-        SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => match tenths_mm {
+        SensorKind::PulsarX1
+        | SensorKind::Pulsar3950
+        | SensorKind::Scyrox3950
+        | SensorKind::Vgn3395 => match tenths_mm {
             7 => Some(0x03),
             10 => Some(0x01),
             20 => Some(0x02),
@@ -617,7 +626,10 @@ pub fn supported_lod_tenths(sensor: SensorKind) -> Vec<u8> {
         | SensorKind::AtkUltra
         | SensorKind::AtkPaw3955Master
         | SensorKind::AtkStep50 => (7..=17).collect(),
-        SensorKind::PulsarX1 | SensorKind::Pulsar3950 | SensorKind::Scyrox3950 => vec![7, 10, 20],
+        SensorKind::PulsarX1
+        | SensorKind::Pulsar3950
+        | SensorKind::Scyrox3950
+        | SensorKind::Vgn3395 => vec![7, 10, 20],
         SensorKind::Lamzu3395 => vec![10, 20],
         SensorKind::Scyrox3955 => vec![7, 9, 12, 14, 16],
         SensorKind::Wlmouse26k
@@ -638,7 +650,14 @@ pub fn supported_sleep_secs(brand: Brand) -> Vec<u16> {
         | Brand::Zowie
         | Brand::Mchose
         | Brand::Razer
-        | Brand::Logitech => vec![30, 60, 120, 300, 600, 1800],
+        | Brand::Logitech
+        | Brand::Vgn
+        | Brand::Finalmouse
+        | Brand::Rapoo
+        | Brand::AsusRog
+        | Brand::EndgameGear
+        | Brand::Vaxee
+        | Brand::Ninjutso => vec![30, 60, 120, 300, 600, 1800],
     }
 }
 
@@ -656,7 +675,14 @@ fn is_valid_sleep_secs(brand: Brand, secs: u16) -> bool {
         | Brand::Zowie
         | Brand::Mchose
         | Brand::Razer
-        | Brand::Logitech => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
+        | Brand::Logitech
+        | Brand::Vgn
+        | Brand::Finalmouse
+        | Brand::Rapoo
+        | Brand::AsusRog
+        | Brand::EndgameGear
+        | Brand::Vaxee
+        | Brand::Ninjutso => matches!(secs, 30 | 60 | 120 | 300 | 600 | 1800),
     }
 }
 
@@ -796,11 +822,27 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
     let sensor = info.sensor_kind.unwrap_or(spec.default_sensor);
     let (dpi_min, dpi_max, dpi_button_step) = dpi_limits(sensor);
 
+    // VGN 391D dongles and unknown VGN submodels stay read-only until individually verified.
+    if spec.brand == Brand::Vgn && spec.vid == crate::registry::VID_VGN_391D {
+        return WriteCaps {
+            readonly_notice: Some(crate::protocol::ReadOnlyNotice::ReadOnlySubmodel),
+            ..WriteCaps::default()
+        };
+    }
     let fallback_cap = if spec.brand == Brand::Lamzu {
         match spec.pid {
             0xF50D | 0xF50F => 1000, // Early LAMZU 1K receiver / wired ceiling
             0xF510 => 4000,          // Early LAMZU 4K receiver ceiling
             _ => 1000,
+        }
+    } else if spec.brand == Brand::Vgn {
+        match spec.pid {
+            0xF503 | 0xF58E | 0x1085 | 0xFB50 | 0x104D => 1000,
+            0xF505 => 4000,
+            _ => match spec.connection {
+                ConnectionMode::Wired => 1000,
+                ConnectionMode::Wireless => 8000,
+            },
         }
     } else {
         match spec.connection {
@@ -808,8 +850,11 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
             ConnectionMode::Wireless => 8000,
         }
     };
-    let rate_cap = if spec.brand == Brand::Lamzu && matches!(spec.pid, 0xF50D | 0xF50F) {
-        // Strictly enforce 1000 Hz ceiling on LAMZU 1K receiver / wired even if handshake reports higher.
+    let rate_cap = if (spec.brand == Brand::Lamzu && matches!(spec.pid, 0xF50D | 0xF50F))
+        || (spec.brand == Brand::Vgn
+            && matches!(spec.pid, 0xF503 | 0xF58E | 0x1085 | 0xFB50 | 0x104D))
+    {
+        // Strictly enforce 1000 Hz ceiling on 1K receivers even if handshake reports higher.
         1000
     } else {
         info.max_polling_rate_hz
@@ -825,9 +870,19 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
 
     // ATK A9 Ultimate `(1, 3)` stores AngleSnapping at `0x00BF` instead of `0x00AF`; keep it read-only.
     let angle_register_verified = match spec.brand {
-        Brand::Pulsar | Brand::Scyrox | Brand::Lamzu => true,
+        Brand::Pulsar | Brand::Scyrox | Brand::Lamzu | Brand::Vgn => true,
         Brand::Atk => info.cid_mid != Some((1, 3)),
-        Brand::Wlmouse | Brand::Zowie | Brand::Mchose | Brand::Razer | Brand::Logitech => false,
+        Brand::Wlmouse
+        | Brand::Zowie
+        | Brand::Mchose
+        | Brand::Razer
+        | Brand::Logitech
+        | Brand::Finalmouse
+        | Brand::Rapoo
+        | Brand::AsusRog
+        | Brand::EndgameGear
+        | Brand::Vaxee
+        | Brand::Ninjutso => false,
     };
 
     let (sensor_modes, sensor_mode_lock, can_turbo_20k, turbo_20k_lock, turbo_links_perf_mode) =
@@ -887,7 +942,14 @@ pub fn write_capabilities(spec: &DeviceSpec, info: &DriverInfo) -> WriteCaps {
             | Brand::Zowie
             | Brand::Mchose
             | Brand::Razer
-            | Brand::Logitech => (Vec::new(), None, false, None, false),
+            | Brand::Logitech
+            | Brand::Vgn
+            | Brand::Finalmouse
+            | Brand::Rapoo
+            | Brand::AsusRog
+            | Brand::EndgameGear
+            | Brand::Vaxee
+            | Brand::Ninjutso => (Vec::new(), None, false, None, false),
         };
 
     WriteCaps {
@@ -1134,7 +1196,14 @@ pub fn plan_write(
                 | Brand::Zowie
                 | Brand::Mchose
                 | Brand::Razer
-                | Brand::Logitech => Err(ProtocolError::Unsupported("sensor mode unsupported")),
+                | Brand::Logitech
+                | Brand::Vgn
+                | Brand::Finalmouse
+                | Brand::Rapoo
+                | Brand::AsusRog
+                | Brand::EndgameGear
+                | Brand::Vaxee
+                | Brand::Ninjutso => Err(ProtocolError::Unsupported("sensor mode unsupported")),
             }
         }
         WriteParam::Turbo20k(enabled) => {
@@ -1194,7 +1263,14 @@ pub fn plan_write(
                 | Brand::Zowie
                 | Brand::Mchose
                 | Brand::Razer
-                | Brand::Logitech => Err(ProtocolError::Unsupported("sensor mode unsupported")),
+                | Brand::Logitech
+                | Brand::Vgn
+                | Brand::Finalmouse
+                | Brand::Rapoo
+                | Brand::AsusRog
+                | Brand::EndgameGear
+                | Brand::Vaxee
+                | Brand::Ninjutso => Err(ProtocolError::Unsupported("sensor mode unsupported")),
             }
         }
     }
@@ -1788,7 +1864,14 @@ pub fn read_driver_info(
         | Brand::Zowie
         | Brand::Mchose
         | Brand::Razer
-        | Brand::Logitech => {}
+        | Brand::Logitech
+        | Brand::Vgn
+        | Brand::Finalmouse
+        | Brand::Rapoo
+        | Brand::AsusRog
+        | Brand::EndgameGear
+        | Brand::Vaxee
+        | Brand::Ninjutso => {}
     }
     if !perf_raw.is_empty() {
         info.perf_raw = Some(perf_raw);
@@ -2596,5 +2679,42 @@ mod tests {
         let lamzu_caps = write_capabilities(&lamzu_1k, &lamzu_info);
         assert_eq!(lamzu_caps.polling_rates, vec![125, 250, 500, 1000]);
         assert_eq!(lamzu_caps.lod_tenths_mm, vec![10, 20]);
+
+        // VGN / VXE 1K receiver (`373B:104D` MAD R 1K) strictly capped at 1000 Hz; `391D` stays read-only
+        let vxe_1k = DeviceSpec {
+            vid: 0x373B,
+            pid: 0x104D,
+            default_name: "VXE MAD R (1K)",
+            brand: Brand::Vgn,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::Vgn3395,
+        };
+        let vxe_caps = write_capabilities(
+            &vxe_1k,
+            &DriverInfo {
+                sensor_kind: Some(SensorKind::Vgn3395),
+                max_polling_rate_hz: Some(8000),
+                ..Default::default()
+            },
+        );
+        assert!(vxe_caps.writable);
+        assert_eq!(vxe_caps.polling_rates, vec![125, 250, 500, 1000]);
+
+        let vgn_391d = DeviceSpec {
+            vid: crate::registry::VID_VGN_391D,
+            pid: 0x102D,
+            default_name: "VGN Dragonfly F2 MasterGT",
+            brand: Brand::Vgn,
+            connection: ConnectionMode::Wireless,
+            protocol: ProtocolKind::Compx17,
+            default_sensor: SensorKind::Vgn3395,
+        };
+        let ro_caps = write_capabilities(&vgn_391d, &DriverInfo::default());
+        assert!(!ro_caps.writable);
+        assert_eq!(
+            ro_caps.readonly_notice,
+            Some(crate::protocol::ReadOnlyNotice::ReadOnlySubmodel)
+        );
     }
 }
