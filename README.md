@@ -7,8 +7,8 @@
 <p>
   <a href="https://github.com/Leonade112/battery-hub/releases"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10/11"></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/Binary-~780%20KB-2EA043?style=flat-square" alt="Binary Size ~780 KB">
-  <img src="https://img.shields.io/badge/RAM-~1.5--2.3%20MB-0E8A16?style=flat-square" alt="RAM ~1.5-2.3 MB">
+  <img src="https://img.shields.io/badge/Binary-~785%20KB-2EA043?style=flat-square" alt="Binary Size ~785 KB">
+  <img src="https://img.shields.io/badge/RAM-~1.3--2.2%20MB-0E8A16?style=flat-square" alt="RAM ~1.3-2.2 MB">
   <img src="https://img.shields.io/badge/UI-Pure%20Win32%20%C2%B7%20Zero%20WebView-5319E7?style=flat-square" alt="Pure Win32 Zero WebView">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT"></a>
 </p>
@@ -37,8 +37,8 @@
 
 | 维度 | BatteryHub | 传统官方桌面驱动（Electron / WebView / 多服务套件） |
 | :--- | :--- | :--- |
-| **程序体积** | 单文件绿色便携 **~780 KB**（仅依赖 `windows` crate） | 安装包与运行库通常 **200 MB ~ 1.5 GB+** |
-| **常驻内存** | 实测约 **1.5 ~ 2.3 MB**，Flyout 关闭即 `DestroyWindow` 全回收 | 常驻 **150 MB ~ 600 MB+** |
+| **程序体积** | 单文件绿色便携 **~785 KB**（仅依赖 `windows` crate） | 安装包与运行库通常 **200 MB ~ 1.5 GB+** |
+| **常驻内存** | 实测常驻私有内存 **~1.3 ~ 2.2 MB**，零 GDI / 句柄泄漏；关闭 Flyout 即销毁资源并归还冷页工作集 | 常驻 **150 MB ~ 600 MB+** |
 | **后台进程 / 线程** | 单进程、**零常驻后台线程**（按需短命线程读写） | 多守护服务 + 浏览器内核子进程常驻 |
 | **休眠鼠标续航** | 空闲 ≥ 3 分钟自动跳过 HID；后台仅最小电量包，**绝不唤醒休眠鼠标** | 高频心跳/灯效同步易反复唤醒鼠标耗电 |
 | **官网网页驱动兼容** | **短生命周期 HID 句柄**，即用即关，零通道抢占 | 常驻独占接口，导致网页驱动无法连接或互相冲突 |
@@ -51,7 +51,8 @@
 ### 1. Windows 11 原生 Fluent 美学与极简交互
 - **统一双行任务栏微胶囊挂件（默认）**：紧贴系统托盘左侧自动停靠，无论单设备还是多设备均统一呈现精炼微胶囊，支持实时预览三档尺寸——**`紧凑`（46px）** / **`标准`（64px，含 `Segoe Fluent Icons` 细线鼠标图标）** / **`大号`（76px，醒目比例 + 2px 内容对齐状态条）**；多设备按稳定标识固定左右顺序不随休眠跳动。
 - **多槽位托盘图标模式**：支持最多 8 枚独立固定 `GUID` 托盘数字图标（拔出/隐藏立即 `NIM_DELETE + DestroyIcon` 零残留），多设备附带顶部区分色条或双字母标签，`100` 像素对齐且严格预乘 Alpha 零白边。
-- **0ms 秒开 + 双视图 Fluent Flyout**：左键点击任意设备格即 **0ms 秒开**并将该鼠标**置顶聚焦**，同时后台一次性线程静默复检所有接收器是否已唤醒；内置**偏好设置视图**（点击底部 4× 超采样 **`⚙`** 或右键极简 3 项菜单中的 **`偏好设置`** 进入），所有设置即时生效且支持实时预览，失焦或按 `Esc` 立即销毁回收全部 GDI 资源。
+- **0ms 秒开 + 双视图 Fluent Flyout**：左键点击任意设备格即 **0ms 秒开**并将该鼠标**置顶聚焦**，同时后台一次性线程静默复检所有接收器是否已唤醒；内置**偏好设置视图**（点击底部 4× 超采样 **`⚙`** 或右键极简 3 项菜单中的 **`偏好设置`** 进入），所有设置即时生效且支持实时预览；对无驱硬件、板载受限或只读子型号自动呈现清晰的只读提示，失焦或按 `Esc` 立即 `DestroyWindow` 回收全部 GDI 资源并归还工作集冷页。
+- **极致轻量化底层架构**：使用轻量的 `cfgmgr32.dll` 替代重型 `setupapi.dll` 枚举 HID 接口，任务栏挂件模式下按需懒加载 `shell32.dll`，配合 RAII 守卫严格回收每一次重绘与扫描产生的 GDI / 系统句柄。
 
 ### 2. 免装官驱的高频参数快捷调节
 - **硬件级真分辨率 DPI 微调**：支持一键切档、直接输入整数，以及按底层寄存器真实能力开放 **`[-10]` `[-1]` `[输入]` `[+1]` `[+10]` `[✓]`**（1 DPI 传感器）或 `±10` / `±50` 对称步进；**长按连续步进（`350ms` 起步 / `75ms` 连发），松手停顿 `250ms` 合并写入一次保护鼠标 Flash**，点 `[✓]` 或按 `Enter` 立刻提交并收起。
@@ -160,6 +161,9 @@
 # 真机写入诊断模式：执行单次写入并逐帧打印 TX/RX ACK 耗时与硬件回读确认
 .\battery_hub.exe --verify-write stage=2
 
+# 内存工作集、私有提交与 GDI / USER / 系统句柄生命周期诊断（含 10 次 Flyout 开关压测）
+.\battery_hub.exe --mem-diag
+
 # 托盘与挂件自检诊断模式 / 帮助
 .\battery_hub.exe --tray-diag
 .\battery_hub.exe --help
@@ -178,7 +182,7 @@ cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-# 编译极致瘦身 Release 版本（opt-level = "z" + LTO + strip，单文件产物约 780 KB）
+# 编译极致瘦身 Release 版本（opt-level = "z" + LTO + strip，单文件产物约 785 KB）
 cargo build --release --locked
 ```
 

@@ -337,8 +337,9 @@ fn rasterize_gdi_4x_downsampled(
 
     let max_hi_w = max_w_px * SUPERSAMPLE_SCALE;
     let mut cur_h = font_h_4x.max(24);
-    let sw = (max_hi_w * 2).max(160);
-    let sh = (cur_h as usize * 2).max(112);
+    // Keep generous clip-free padding while avoiding 8x8 (64x area) transient DIB over-allocation.
+    let sw = (max_hi_w + 64).max(96);
+    let sh = (cur_h as usize + 48).max(64);
 
     unsafe {
         let dc = OwnedDc(CreateCompatibleDC(None));

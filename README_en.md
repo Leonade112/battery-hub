@@ -7,8 +7,8 @@
 <p>
   <a href="https://github.com/Leonade112/battery-hub/releases"><img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10/11"></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/Binary-~780%20KB-2EA043?style=flat-square" alt="Binary Size ~780 KB">
-  <img src="https://img.shields.io/badge/RAM-~1.5--2.3%20MB-0E8A16?style=flat-square" alt="RAM ~1.5-2.3 MB">
+  <img src="https://img.shields.io/badge/Binary-~785%20KB-2EA043?style=flat-square" alt="Binary Size ~785 KB">
+  <img src="https://img.shields.io/badge/RAM-~1.3--2.2%20MB-0E8A16?style=flat-square" alt="RAM ~1.3-2.2 MB">
   <img src="https://img.shields.io/badge/UI-Pure%20Win32%20%C2%B7%20Zero%20WebView-5319E7?style=flat-square" alt="Pure Win32 Zero WebView">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT"></a>
 </p>
@@ -37,8 +37,8 @@
 
 | Metric | BatteryHub | Traditional Vendor Suites (Electron / WebView / Services) |
 | :--- | :--- | :--- |
-| **Footprint** | Single portable binary **~780 KB** (depends only on `windows` crate) | Typically **200 MB – 1.5 GB+** installed |
-| **Resident RAM** | Measured **~1.5 – 2.3 MB**; Flyout destroys all GDI resources on close | Typically **150 MB – 600 MB+** resident |
+| **Footprint** | Single portable binary **~785 KB** (depends only on `windows` crate) | Typically **200 MB – 1.5 GB+** installed |
+| **Resident RAM** | Measured **~1.3 – 2.2 MB** private memory, zero GDI/handle leaks; destroys Flyout & trims cold pages on close | Typically **150 MB – 600 MB+** resident |
 | **Background Processes** | Single process, **zero idle background threads** | Multiple daemon services + browser helper processes |
 | **Sleeping Mouse Battery** | Skips HID when idle ≥ 3 min; minimal battery-only poll **never wakes sleeping mice** | Frequent telemetry / RGB sync wakes mice and drains battery |
 | **Web Driver Compatibility** | **Short-lived HID handles**, opened and closed immediately — zero lockouts | Holds vendor HID handles open, blocking web configurators |
@@ -51,7 +51,8 @@
 ### 1. Native Windows 11 Fluent Aesthetics & Effortless UX
 - **Unified Dual-Row Taskbar Widget (Default)**: Docks neatly left of the Windows 11 system tray with 3 live-previewable sizes — **`Compact` (46px)**, **`Standard` (64px, with crisp `Segoe Fluent Icons` mouse glyph)**, and **`Large` (76px, bold digits + content-aligned 2px bar)**. Multi-device slot order stays fixed left-to-right even as mice enter sleep.
 - **Multi-Slot Tray Icon Mode**: Up to 8 independent fixed-`GUID` tray icons (released immediately via `NIM_DELETE + DestroyIcon` on unplug/hide), with multi-device accent strips / 2-char tags and premultiplied-alpha pixel-aligned `100` rendering (zero white halo).
-- **0ms Instant Dual-View Fluent Flyout**: Left-click any slot to open in **0ms** with that mouse focused at the **top**, while a one-shot background thread quietly checks all receivers for newly awakened mice. Switch in place to the built-in **Preferences view** via the 4x supersampled **`⚙`** gear button (or the flat 3-item right-click menu); closing on blur or `Esc` destroys the window and reclaims all GDI handles.
+- **0ms Instant Dual-View Fluent Flyout**: Left-click any slot to open in **0ms** with that mouse focused at the **top**, while a one-shot background thread quietly checks all receivers for newly awakened mice. Switch in place to the built-in **Preferences view** via the 4x supersampled **`⚙`** gear button (or the flat 3-item right-click menu); driverless hardware, onboard-locked mice, and read-only sub-models display clear read-only notices, and closing on blur or `Esc` calls `DestroyWindow`, reclaims all GDI handles, and trims cold working-set pages.
+- **Ultra-Lean Native Architecture**: Enumerates HID interfaces via lightweight `cfgmgr32.dll` instead of `setupapi.dll`, lazy-loads `shell32.dll` on demand in Taskbar Widget mode, and enforces strict RAII cleanup for every GDI and OS handle.
 
 ### 2. Driverless High-Frequency Parameter Editing
 - **Hardware-True Precision DPI Editor**: One-click stage switching, direct numeric input, and symmetric hardware-resolution steppers — **`[-10]` `[-1]` `[Input]` `[+1]` `[+10]` `[✓]`** for native 1-DPI sensors or `±10` / `±50` for 10/50-step registers. **Hold any step button for smooth repeat (`350ms` delay / `75ms` repeat) coalesced into a single Flash-safe HID write `250ms` after release**; click `[✓]` or press `Enter` to commit and auto-collapse.
@@ -160,6 +161,9 @@ If a new mouse or dongle revision reuses a supported protocol (`compx17` | `scyr
 # Live write verification: sends one write and traces TX/RX ACK latency + hardware readback
 .\battery_hub.exe --verify-write stage=2
 
+# Memory working set, private commit, and GDI / USER / OS handle lifecycle diagnostics (including 10x Flyout open/close stress cycles)
+.\battery_hub.exe --mem-diag
+
 # Tray / taskbar widget self-diagnostics & CLI help
 .\battery_hub.exe --tray-diag
 .\battery_hub.exe --help
@@ -178,7 +182,7 @@ cargo fmt -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-# Build size-optimized Release executable (opt-level = "z" + LTO + strip, ~780 KB single binary)
+# Build size-optimized Release executable (opt-level = "z" + LTO + strip, ~785 KB single binary)
 cargo build --release --locked
 ```
 

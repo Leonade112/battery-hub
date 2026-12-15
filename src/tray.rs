@@ -10,6 +10,7 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{
@@ -17,13 +18,13 @@ use windows::Win32::Foundation::{
     NO_ERROR, POINT, RECT, SetLastError, WPARAM,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
-    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_STATE,
-    NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE,
+    NOTIFY_ICON_STATE, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
@@ -38,7 +39,69 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_POWERBROADCAST,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
-use windows::core::{BOOL, GUID, PCWSTR, w};
+use windows::core::{BOOL, GUID, HRESULT, PCSTR, PCWSTR, s, w};
+
+type FnShellNotifyIconW =
+    unsafe extern "system" fn(NOTIFY_ICON_MESSAGE, *const NOTIFYICONDATAW) -> BOOL;
+type FnShellNotifyIconGetRect =
+    unsafe extern "system" fn(*const NOTIFYICONIDENTIFIER, *mut RECT) -> HRESULT;
+
+struct Shell32Api {
+    notify_icon: Option<FnShellNotifyIconW>,
+    notify_icon_get_rect: Option<FnShellNotifyIconGetRect>,
+}
+
+/// Lazily loads `shell32.dll` ONLY when Tray Icon mode is actually invoked, keeping
+/// `shell32.dll` + `combase.dll` + `shlwapi.dll` (~12 MB) unmapped in default Taskbar Widget mode.
+fn shell32_api() -> &'static Shell32Api {
+    static API: OnceLock<Shell32Api> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("shell32.dll")) else {
+            return Shell32Api {
+                notify_icon: None,
+                notify_icon_get_rect: None,
+            };
+        };
+        let p_notify = GetProcAddress(hmod, PCSTR(s!("Shell_NotifyIconW").as_ptr()));
+        let p_rect = GetProcAddress(hmod, PCSTR(s!("Shell_NotifyIconGetRect").as_ptr()));
+        Shell32Api {
+            notify_icon: p_notify.map(|f| std::mem::transmute::<_, FnShellNotifyIconW>(f)),
+            notify_icon_get_rect: p_rect
+                .map(|f| std::mem::transmute::<_, FnShellNotifyIconGetRect>(f)),
+        }
+    })
+}
+
+unsafe fn shell_notify_icon(msg: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> BOOL {
+    match shell32_api().notify_icon {
+        Some(f) => unsafe { f(msg, data as *const NOTIFYICONDATAW) },
+        None => BOOL(0),
+    }
+}
+
+unsafe fn shell_notify_icon_get_rect(ident: &NOTIFYICONIDENTIFIER) -> Option<RECT> {
+    let f = shell32_api().notify_icon_get_rect?;
+    let mut rc = RECT::default();
+    let hr = unsafe { f(ident as *const NOTIFYICONIDENTIFIER, &mut rc as *mut RECT) };
+    hr.is_ok().then_some(rc)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetProcessWorkingSetSize(
+        hprocess: HANDLE,
+        min_working_set: usize,
+        max_working_set: usize,
+    ) -> i32;
+}
+
+/// Hints Windows to trim cold startup/DLL/flyout pages out of the process Working Set
+/// after the Flyout closes or startup initialization finishes.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 
 use crate::battery_state::{
     BatteryCache, SiblingEndpoint, default_cache_path, make_device_key, now_unix_secs,
@@ -757,7 +820,7 @@ impl TrayApp {
         if slot.added {
             let nid = build_slot_notify_data(self.hwnd, slot, None, None);
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = shell_notify_icon(NIM_DELETE, &nid);
             }
             slot.added = false;
             slot.last_visual = None;
@@ -961,7 +1024,7 @@ impl TrayApp {
                     GUID::zeroed()
                 },
             };
-            if let Ok(rc) = unsafe { Shell_NotifyIconGetRect(&ident) }
+            if let Some(rc) = unsafe { shell_notify_icon_get_rect(&ident) }
                 && rc.right > rc.left
                 && rc.bottom > rc.top
             {
@@ -1890,7 +1953,7 @@ fn try_add_slot_icon(
         let nid_guid = build_slot_notify_data(hwnd, slot, Some(icon_handle), Some(tooltip));
         let (ok1, err1) = unsafe {
             SetLastError(NO_ERROR);
-            let ok = Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool();
+            let ok = shell_notify_icon(NIM_ADD, &nid_guid).as_bool();
             let err = GetLastError().0;
             (ok, err)
         };
@@ -1901,9 +1964,9 @@ fn try_add_slot_icon(
             return true;
         }
         let (ok2, err2) = unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid_guid);
+            let _ = shell_notify_icon(NIM_DELETE, &nid_guid);
             SetLastError(NO_ERROR);
-            let ok = Shell_NotifyIconW(NIM_ADD, &nid_guid).as_bool();
+            let ok = shell_notify_icon(NIM_ADD, &nid_guid).as_bool();
             let err = GetLastError().0;
             (ok, err)
         };
@@ -1922,7 +1985,7 @@ fn try_add_slot_icon(
     let nid_uid = build_slot_notify_data(hwnd, slot, Some(icon_handle), Some(tooltip));
     let (ok_uid1, err_uid1) = unsafe {
         SetLastError(NO_ERROR);
-        let ok = Shell_NotifyIconW(NIM_ADD, &nid_uid).as_bool();
+        let ok = shell_notify_icon(NIM_ADD, &nid_uid).as_bool();
         let err = GetLastError().0;
         (ok, err)
     };
@@ -1933,9 +1996,9 @@ fn try_add_slot_icon(
         return true;
     }
     let (ok_uid2, err_uid2) = unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid_uid);
+        let _ = shell_notify_icon(NIM_DELETE, &nid_uid);
         SetLastError(NO_ERROR);
-        let ok = Shell_NotifyIconW(NIM_ADD, &nid_uid).as_bool();
+        let ok = shell_notify_icon(NIM_ADD, &nid_uid).as_bool();
         let err = GetLastError().0;
         (ok, err)
     };
@@ -2018,7 +2081,7 @@ fn sync_one_tray_slot(
         let nid = build_slot_notify_data(hwnd, slot, Some(icon_handle), Some(tooltip));
         let mod_ok = unsafe {
             SetLastError(NO_ERROR);
-            Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+            shell_notify_icon(NIM_MODIFY, &nid).as_bool()
         };
         if mod_ok {
             true
@@ -2181,6 +2244,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 app.last_flyout_closed_key = app.flyout_focus_key.take();
                 app.last_flyout_closed_ms = unsafe { GetTickCount64() };
                 app.set_widget_tooltip_suppressed(false);
+                trim_working_set();
             }
             LRESULT(0)
         }
@@ -2526,6 +2590,7 @@ fn run_tray_inner(diag: bool) -> i32 {
     }
 
     app.sync_layout_timer();
+    trim_working_set();
     unsafe {
         let _ = SetTimer(
             Some(hwnd),

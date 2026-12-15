@@ -1,8 +1,9 @@
 //! Minimal native Win32 HID enumeration and conflict-free short-lived I/O layer.
 //!
 //! Design guarantees:
-//! - Calls SetupAPI (`SetupDi*`), `hid.dll` (`HidD_*` / `HidP_*`), and `kernel32.dll`
-//!   (`CreateFileW` / `WriteFile` / `ReadFile` / `CancelIoEx` / `CloseHandle`) directly via `windows`.
+//! - Uses lightweight `cfgmgr32.dll` (`CM_Get_Device_Interface_ListW`), `hid.dll` (`HidD_*` /
+//!   `HidP_*`), and `kernel32.dll` (`CreateFileW` / `WriteFile` / `ReadFile` / `CancelIoEx` /
+//!   `CloseHandle`) — completely avoiding `setupapi.dll` (+ `crypt32`/`wintrust`/`devobj`).
 //! - Every communication handle opens with `FILE_SHARE_READ | FILE_SHARE_WRITE` and closes
 //!   immediately on `Drop`, never holding vendor HID channels open so official web drivers
 //!   (Bibimbap / S-Center / ATK Hub) stay available at all times.
@@ -14,9 +15,8 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW,
+    CM_Get_Device_Interface_ListW, CR_BUFFER_SMALL, CR_SUCCESS,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes,
@@ -166,144 +166,155 @@ fn parse_interface_from_path(path: &str) -> Option<u8> {
     u8::from_str_radix(&rest[..hex_len], 16).ok()
 }
 
-/// Enumerates all currently present HID top-level collections using SetupAPI and `hid.dll`.
-/// Each metadata handle is opened with zero access (`0`) and closed immediately.
+/// RAII guard for a zero-access metadata Win32 `HANDLE`.
+struct RawHandleGuard(HANDLE);
+impl Drop for RawHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard for `PHIDP_PREPARSED_DATA` allocated by `HidD_GetPreparsedData`.
+struct PreparsedGuard(PHIDP_PREPARSED_DATA);
+impl Drop for PreparsedGuard {
+    fn drop(&mut self) {
+        if self.0.0 != 0 {
+            unsafe {
+                let _ = HidD_FreePreparsedData(self.0);
+            }
+        }
+    }
+}
+
+/// Enumerates all currently present HID top-level collections via lightweight `cfgmgr32.dll`
+/// (`CM_Get_Device_Interface_ListW`) and `hid.dll`, completely avoiding `setupapi.dll`.
+/// Each metadata handle is opened with zero access (`0`) and closed immediately via RAII `Drop`.
 pub fn enumerate_hid() -> Vec<HidCollection> {
     let mut collections = Vec::new();
-    unsafe {
-        let guid = HidD_GetHidGuid();
-        let Ok(dev_info) = SetupDiGetClassDevsW(
-            Some(&guid),
-            PCWSTR::null(),
-            None,
-            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        ) else {
-            return collections;
-        };
+    let guid = unsafe { HidD_GetHidGuid() };
 
-        let mut iface_data = SP_DEVICE_INTERFACE_DATA {
-            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-            ..Default::default()
-        };
-
-        let mut index = 0u32;
-        while SetupDiEnumDeviceInterfaces(dev_info, None, &guid, index, &mut iface_data).is_ok() {
-            index += 1;
-
-            let mut required = 0u32;
-            let _ = SetupDiGetDeviceInterfaceDetailW(
-                dev_info,
-                &iface_data,
-                None,
-                0,
-                Some(&mut required),
-                None,
-            );
-            if required == 0 {
-                continue;
-            }
-
-            // Allocate a u32-aligned buffer for the variable-length detail struct.
-            let mut detail_buf = vec![0u32; (required as usize).div_ceil(4)];
-            let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-
-            if SetupDiGetDeviceInterfaceDetailW(
-                dev_info,
-                &iface_data,
-                Some(detail_ptr),
-                required,
-                None,
-                None,
+    // Fetch multi-SZ UTF-16 list of present HID device interface paths from cfgmgr32.
+    let mut wide_buf: Vec<u16> = Vec::new();
+    for _ in 0..3 {
+        let mut len = 0u32;
+        let cr = unsafe {
+            CM_Get_Device_Interface_List_SizeW(
+                &mut len,
+                &guid,
+                PCWSTR::null(),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
             )
-            .is_err()
-            {
-                continue;
-            }
+        };
+        if cr != CR_SUCCESS || len <= 1 {
+            return collections;
+        }
+        wide_buf.resize(len as usize, 0);
+        let cr2 = unsafe {
+            CM_Get_Device_Interface_ListW(
+                &guid,
+                PCWSTR::null(),
+                &mut wide_buf,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if cr2 == CR_SUCCESS {
+            break;
+        }
+        if cr2 != CR_BUFFER_SMALL {
+            return collections;
+        }
+    }
 
-            let path = PCWSTR((*detail_ptr).DevicePath.as_ptr())
-                .to_string()
-                .unwrap_or_default();
-            if path.is_empty() {
-                continue;
-            }
-
-            // Open with desired_access = 0 (metadata-only, works even on system-exclusive mice).
-            let Ok(handle) = open_raw(&path, 0, false) else {
-                continue;
-            };
-
-            let mut attrs = HIDD_ATTRIBUTES {
-                Size: size_of::<HIDD_ATTRIBUTES>() as u32,
-                ..Default::default()
-            };
-            let has_attrs = HidD_GetAttributes(handle, &mut attrs);
-
-            let mut usage_page = 0u16;
-            let mut usage = 0u16;
-            let mut input_len = 0u16;
-            let mut output_len = 0u16;
-            let mut feature_len = 0u16;
-
-            let mut preparsed = PHIDP_PREPARSED_DATA::default();
-            if HidD_GetPreparsedData(handle, &mut preparsed) {
-                let mut caps = HIDP_CAPS::default();
-                if HidP_GetCaps(preparsed, &mut caps).is_ok() {
-                    usage_page = caps.UsagePage;
-                    usage = caps.Usage;
-                    input_len = caps.InputReportByteLength;
-                    output_len = caps.OutputReportByteLength;
-                    feature_len = caps.FeatureReportByteLength;
-                }
-                let _ = HidD_FreePreparsedData(preparsed);
-            }
-
-            let mut prod_buf = [0u16; 128];
-            let product = if HidD_GetProductString(
-                handle,
-                prod_buf.as_mut_ptr() as *mut c_void,
-                ((prod_buf.len() - 1) * 2) as u32,
-            ) {
-                utf16_buf_to_string(&prod_buf)
-            } else {
-                String::new()
-            };
-
-            let mut mfg_buf = [0u16; 128];
-            let manufacturer = if HidD_GetManufacturerString(
-                handle,
-                mfg_buf.as_mut_ptr() as *mut c_void,
-                ((mfg_buf.len() - 1) * 2) as u32,
-            ) {
-                utf16_buf_to_string(&mfg_buf)
-            } else {
-                String::new()
-            };
-
-            let _ = CloseHandle(handle);
-
-            if !has_attrs {
-                continue;
-            }
-
-            let interface = parse_interface_from_path(&path);
-            collections.push(HidCollection {
-                path,
-                vid: attrs.VendorID,
-                pid: attrs.ProductID,
-                version_number: attrs.VersionNumber,
-                interface,
-                usage_page,
-                usage,
-                input_len,
-                output_len,
-                feature_len,
-                product,
-                manufacturer,
-            });
+    let mut prod_buf = [0u16; 128];
+    let mut mfg_buf = [0u16; 128];
+    for segment in wide_buf.split(|&c| c == 0) {
+        if segment.is_empty() {
+            break;
+        }
+        let path = String::from_utf16_lossy(segment);
+        if path.is_empty() {
+            continue;
         }
 
-        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+        // Open with desired_access = 0 (metadata-only, works even on system-exclusive mice).
+        let Ok(raw_handle) = open_raw(&path, 0, false) else {
+            continue;
+        };
+        let handle = RawHandleGuard(raw_handle);
+
+        let mut attrs = HIDD_ATTRIBUTES {
+            Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+            ..Default::default()
+        };
+        let has_attrs = unsafe { HidD_GetAttributes(handle.0, &mut attrs) };
+        if !has_attrs {
+            continue;
+        }
+
+        let mut usage_page = 0u16;
+        let mut usage = 0u16;
+        let mut input_len = 0u16;
+        let mut output_len = 0u16;
+        let mut feature_len = 0u16;
+
+        let mut preparsed = PHIDP_PREPARSED_DATA::default();
+        if unsafe { HidD_GetPreparsedData(handle.0, &mut preparsed) } {
+            let guard = PreparsedGuard(preparsed);
+            let mut caps = HIDP_CAPS::default();
+            if unsafe { HidP_GetCaps(guard.0, &mut caps) }.is_ok() {
+                usage_page = caps.UsagePage;
+                usage = caps.Usage;
+                input_len = caps.InputReportByteLength;
+                output_len = caps.OutputReportByteLength;
+                feature_len = caps.FeatureReportByteLength;
+            }
+        }
+
+        prod_buf.fill(0);
+        let product = if unsafe {
+            HidD_GetProductString(
+                handle.0,
+                prod_buf.as_mut_ptr() as *mut c_void,
+                ((prod_buf.len() - 1) * 2) as u32,
+            )
+        } {
+            utf16_buf_to_string(&prod_buf)
+        } else {
+            String::new()
+        };
+
+        mfg_buf.fill(0);
+        let manufacturer = if unsafe {
+            HidD_GetManufacturerString(
+                handle.0,
+                mfg_buf.as_mut_ptr() as *mut c_void,
+                ((mfg_buf.len() - 1) * 2) as u32,
+            )
+        } {
+            utf16_buf_to_string(&mfg_buf)
+        } else {
+            String::new()
+        };
+
+        let interface = parse_interface_from_path(&path);
+        collections.push(HidCollection {
+            path,
+            vid: attrs.VendorID,
+            pid: attrs.ProductID,
+            version_number: attrs.VersionNumber,
+            interface,
+            usage_page,
+            usage,
+            input_len,
+            output_len,
+            feature_len,
+            product,
+            manufacturer,
+        });
     }
 
     collections

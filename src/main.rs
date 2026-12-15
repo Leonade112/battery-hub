@@ -1497,6 +1497,226 @@ fn run_verify_write(args: &[String], lang: Lang) -> ExitCode {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn K32GetProcessMemoryInfo(
+        process: windows::Win32::Foundation::HANDLE,
+        ppsmem_counters: *mut ProcessMemoryCountersEx,
+        cb: u32,
+    ) -> i32;
+    fn GetProcessHandleCount(
+        process: windows::Win32::Foundation::HANDLE,
+        pdw_handle_count: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetGuiResources(process: windows::Win32::Foundation::HANDLE, ui_flags: u32) -> u32;
+}
+
+fn sample_mem_line(label: &str) {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let h = unsafe { GetCurrentProcess() };
+    let mut pmc = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
+    };
+    let mut handles = 0u32;
+    unsafe {
+        let _ = K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb);
+        let _ = GetProcessHandleCount(h, &mut handles);
+    }
+    let gdi = unsafe { GetGuiResources(h, 0) };
+    let user = unsafe { GetGuiResources(h, 1) };
+    outln!(
+        "  {label:<30} | WS={:7.1} KB | Priv={:6.1} KB | PeakWS={:7.1} KB | GDI={gdi:3} | USR={user:3} | Hnd={handles:3}",
+        pmc.working_set_size as f64 / 1024.0,
+        pmc.private_usage as f64 / 1024.0,
+        pmc.peak_working_set_size as f64 / 1024.0,
+    );
+}
+
+fn pump_pending_messages(ms: u64) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    let end = Instant::now() + Duration::from_millis(ms);
+    let mut msg = MSG::default();
+    loop {
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_mem_diag(lang: Lang) -> ExitCode {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::UpdateWindow;
+
+    icon::enable_per_monitor_dpi_v2();
+    outln!("=== BatteryHub Memory & GDI Diagnostics (--mem-diag) ===");
+    sample_mem_line("0. Process startup");
+
+    // 1. Simulate widget render + HID enumeration (same as idle tray startup)
+    let slots = [
+        widget_render::WidgetSlot {
+            device_key: "addr_aabbcc".to_string(),
+            short_name: "TenZ".to_string(),
+            visual: icon::IconVisualState {
+                percent: Some(86),
+                charging: false,
+                sleeping: false,
+            },
+            tooltip: "Pulsar TenZ 2.0: 86%".to_string(),
+        },
+        widget_render::WidgetSlot {
+            device_key: "395a_000d".to_string(),
+            short_name: "V8s".to_string(),
+            visual: icon::IconVisualState {
+                percent: Some(64),
+                charging: false,
+                sleeping: false,
+            },
+            tooltip: "Scyrox V8s: 64%".to_string(),
+        },
+    ];
+    let _surf = widget_render::render_multi_widget_surface(
+        &slots,
+        settings::WidgetSize::Large,
+        144,
+        48,
+        false,
+        None,
+    );
+    drop(_surf);
+    sample_mem_line("1a. After widget 4x render");
+
+    let colls = enumerate_hid();
+    let coll_count = colls.len();
+    drop(colls);
+    sample_mem_line(&format!("1b. After HID enum ({coll_count})"));
+
+    // 2. Open Flyout (Devices view), paint, then switch to Preferences view & paint
+    let (spec, drv) = synthetic_dry_run_profile(Some("3955"), false);
+    let caps = write_capabilities(&spec, &drv);
+    let make_cards = || {
+        vec![flyout::FlyoutCard {
+            device_key: "addr_aabbcc".to_string(),
+            hid_path: None,
+            device_index: 0xFF,
+            vid_pid: (spec.vid, spec.pid),
+            protocol: spec.protocol,
+            name: "Pulsar TenZ 2.0 Mini".to_string(),
+            percent: Some(86),
+            voltage_mv: Some(4080),
+            charging: false,
+            online: true,
+            connection: spec.connection,
+            loading_driver: false,
+            driver: Some(drv.clone()),
+            caps: caps.clone(),
+        }]
+    };
+    let anchor = windows::Win32::Foundation::RECT {
+        left: 1200,
+        top: 980,
+        right: 1280,
+        bottom: 1028,
+    };
+    let prefs = flyout::FlyoutPrefs {
+        display_mode: settings::DisplayMode::TaskbarWidget,
+        widget_size: settings::WidgetSize::Large,
+        poll_interval_mins: 5,
+        language: lang,
+        show_sleeping: true,
+        autostart: false,
+    };
+
+    if let Some(fh) = flyout::open_flyout(
+        HWND::default(),
+        anchor,
+        make_cards(),
+        "13:50".to_string(),
+        lang,
+        flyout::FlyoutView::Devices,
+        prefs,
+    ) {
+        unsafe {
+            let _ = UpdateWindow(fh);
+        }
+        pump_pending_messages(150);
+        sample_mem_line("2a. Flyout Devices painted");
+
+        flyout::switch_flyout_view(fh, flyout::FlyoutView::Settings);
+        unsafe {
+            let _ = UpdateWindow(fh);
+        }
+        pump_pending_messages(150);
+        sample_mem_line("2b. Flyout Settings");
+
+        flyout::close_flyout(fh);
+        pump_pending_messages(150);
+        tray::trim_working_set();
+    }
+    sample_mem_line("3a. Right after Flyout close");
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    pump_pending_messages(50);
+    sample_mem_line("3b. 5s after Flyout close");
+
+    // 4. 10 consecutive open -> paint -> Settings -> close cycles
+    for _ in 0..10 {
+        if let Some(fh) = flyout::open_flyout(
+            HWND::default(),
+            anchor,
+            make_cards(),
+            "13:51".to_string(),
+            lang,
+            flyout::FlyoutView::Devices,
+            prefs,
+        ) {
+            unsafe {
+                let _ = UpdateWindow(fh);
+            }
+            pump_pending_messages(40);
+            flyout::switch_flyout_view(fh, flyout::FlyoutView::Settings);
+            unsafe {
+                let _ = UpdateWindow(fh);
+            }
+            pump_pending_messages(40);
+            flyout::close_flyout(fh);
+            pump_pending_messages(40);
+            tray::trim_working_set();
+        }
+    }
+    sample_mem_line("4. After 10x open/close");
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -1543,6 +1763,10 @@ fn main() -> ExitCode {
 
     if args.iter().any(|a| a == "--verify-write") {
         return run_verify_write(&args, lang);
+    }
+
+    if args.iter().any(|a| a == "--mem-diag") {
+        return run_mem_diag(lang);
     }
 
     eoutln!(
